@@ -9,7 +9,9 @@ use sherpa_onnx::{
 
 use crate::attribution::Turn;
 
-pub const CLUSTER_THRESHOLD: f32 = 0.75;
+// Complete-linkage cosine distance: a larger threshold permits more merging.
+// Keep automatic speaker counts; an incorrect fixed count can hide real voices.
+pub const CLUSTER_THRESHOLD: f32 = 0.85;
 const MIN_SECONDS: f64 = 2.0;
 
 pub struct Diarizer {

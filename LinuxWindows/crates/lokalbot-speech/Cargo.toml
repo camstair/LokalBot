@@ -20,7 +20,7 @@ serde_json.workspace = true
 unicode-normalization.workspace = true
 # Static libraries from the k2-fsa release (onnxruntime included); see
 # LinuxWindows/.cargo/config.toml for the Windows CRT setting they need.
-sherpa-onnx = "1.13.8"
+sherpa-onnx = "2.0.4"
 
 [dev-dependencies]
 tempfile.workspace = true
