@@ -273,6 +273,16 @@ impl MeetingsPage {
             let status = self.render_status(&doc, cx);
             let on_screen = (!doc.screen.is_empty()).then(|| self.render_on_screen_now(&doc, cx));
             let header = self.transcript_header(cx);
+            let review_toggle = (!doc.meeting.is_live()).then(|| {
+                v_flex().gap(px(4.)).px(metric::PANEL_INSET).py(px(7.))
+                    .child(Button::new("toggle-speaker-review").outline().xsmall()
+                        .label(if self.speaker_review.is_some() { "Close speaker review" } else { "Review speakers (prototype)" })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_speaker_review(cx))))
+                    .when(self.speaker_review.is_some(), |panel| panel.child(
+                        div().text_size(ty::SECONDARY).text_color(lb.text_secondary)
+                            .child("Review edits stay local and separate from your transcript, exports, and voice profiles.")
+                    ))
+            });
             let top = v_flex()
                 .w_full()
                 .bg(lb.panel)
@@ -283,6 +293,7 @@ impl MeetingsPage {
                 .rounded_t(metric::GROUP_RADIUS)
                 .child(header)
                 .child(ui::divider(cx))
+                .children(review_toggle)
                 .child(div().h(px(2.)));
             let piece = v_flex()
                 .w_full()
@@ -300,6 +311,7 @@ impl MeetingsPage {
         }
         let last = row_ix + 1 == doc.rows.len();
         let line = self.render_line(&doc, row_ix, cx);
+        let review = self.render_speaker_review_controls(&doc, row_ix, cx);
         let middle = v_flex()
             .w_full()
             .bg(lb.panel)
@@ -308,6 +320,7 @@ impl MeetingsPage {
             .border_color(lb.group_stroke)
             .px(metric::PANEL_INSET - px(layout::LINE_INSET))
             .child(line)
+            .children(review)
             .when(last, |this| this.pb(px(14.)));
         let piece = if last {
             let engine = super::page_search::engine_line(&doc);

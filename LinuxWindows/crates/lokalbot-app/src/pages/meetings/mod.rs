@@ -10,6 +10,7 @@ mod playback;
 mod presentation;
 pub(crate) mod recap;
 mod speaker_identity;
+mod speaker_review;
 mod speaker_suggestions;
 mod spoken;
 mod transcript;
@@ -117,6 +118,7 @@ pub struct MeetingsPage {
     recap_expanded: bool,
     full_notes_expanded: bool,
     transcript_state: ListState,
+    speaker_review: Option<speaker_review::SpeakerReview>,
     find: FindBar,
     notes: NotesEditor,
     live_notes: NotesEditor,
@@ -271,6 +273,7 @@ impl MeetingsPage {
             recap_expanded: false,
             full_notes_expanded: false,
             transcript_state: ListState::new(0, ListAlignment::Top, px(600.)),
+            speaker_review: None,
             find: FindBar {
                 scroll: gpui_kit::ScrollHandle::new(),
                 reveal: Default::default(),
@@ -512,6 +515,7 @@ impl MeetingsPage {
                 let audio_changed = this.doc.as_ref().is_some_and(|d| {
                     d.meeting.ended_at != doc.meeting.ended_at || d.has_audio != doc.has_audio
                 });
+                this.reconcile_speaker_review(&doc);
                 let doc = Rc::new(doc);
                 if switched || this.transcript_state.item_count() != doc.rows.len() + 1 {
                     this.transcript_state.reset(doc.rows.len() + 1);
