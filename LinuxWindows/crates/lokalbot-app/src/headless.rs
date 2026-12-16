@@ -3,9 +3,19 @@ use lokalbot_core::{Library, LibraryPaths, Settings};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
-    Health { day: Option<String>, json: bool },
-    Dream { day: Option<String> },
+    Health {
+        day: Option<String>,
+        json: bool,
+    },
+    Dream {
+        day: Option<String>,
+    },
     ExportDiagnostics(std::path::PathBuf),
+    VoiceEvaluate {
+        target: Option<String>,
+        explicit_root: bool,
+        output: Option<std::path::PathBuf>,
+    },
 }
 
 pub fn parse(arguments: &[String]) -> Option<Command> {
@@ -15,6 +25,20 @@ pub fn parse(arguments: &[String]) -> Option<Command> {
             .position(|argument| argument == flag)
             .and_then(|index| arguments.get(index + 1))
     };
+    if arguments
+        .iter()
+        .any(|argument| argument == "--voice-evaluate")
+    {
+        return Some(Command::VoiceEvaluate {
+            target: value("--voice-target")
+                .filter(|s| !s.starts_with("--"))
+                .cloned(),
+            explicit_root: LibraryPaths::root_from_args(arguments).is_some(),
+            output: value("--voice-report")
+                .filter(|s| !s.starts_with("--"))
+                .map(Into::into),
+        });
+    }
     if arguments.iter().any(|argument| argument == "--health") {
         return Some(Command::Health {
             day: value("--day").cloned(),
@@ -58,11 +82,76 @@ fn health(
     Ok(())
 }
 
+fn voice_evaluate(
+    paths: &LibraryPaths,
+    target: Option<&str>,
+    output: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    use lokalbot_core::voice::{Store, evaluate};
+    let library = Library::open_read_only(paths.clone())?;
+    let key = lokalbot_engine::secrets::speaker_identity_key(false)?;
+    let store = Store::new(paths.root().to_path_buf(), key, |_| false);
+    let profiles = store.profiles()?.profiles;
+    let mut folds = Vec::new();
+    for meeting in library
+        .list_meetings()?
+        .iter()
+        .filter(|m| !m.is_sample() && !m.is_live())
+    {
+        let state = store.state(meeting)?;
+        let fold = evaluate(&state, &profiles, target);
+        if fold.reference_labels > 0 {
+            folds.push(fold);
+        }
+    }
+    let report = serde_json::to_string_pretty(&serde_json::json!({
+        "method": "held-out recorded evidence; boundaries not rerun",
+        "profileCount": profiles.len(),
+        "folds": folds
+    }))?;
+    if let Some(output) = output {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)?;
+        file.write_all(report.as_bytes())?;
+    } else {
+        println!("{report}");
+    }
+    Ok(())
+}
+
 pub fn run(command: &Command, paths: &LibraryPaths) -> i32 {
+    if let Command::VoiceEvaluate {
+        target,
+        explicit_root,
+        output,
+    } = command
+    {
+        if !explicit_root
+            || paths.root().canonicalize().ok().is_none_or(|root| {
+                LibraryPaths::default_root().canonicalize().ok().as_ref() == Some(&root)
+            })
+        {
+            eprintln!("--voice-evaluate requires --lokalbot-storage-root for an isolated library.");
+            return 2;
+        }
+        return match voice_evaluate(paths, target.as_deref(), output.as_deref()) {
+            Ok(()) => 0,
+            Err(_) => {
+                eprintln!(
+                    "Voice evaluation could not read the local library or its sealed evidence."
+                );
+                1
+            }
+        };
+    }
     let result = (|| -> Result<(), String> {
         let settings = Settings::load(&paths.settings_file());
         let library = Library::open(paths.clone()).map_err(|err| format!("{err:#}"))?;
         match command {
+            Command::VoiceEvaluate { .. } => unreachable!(),
             Command::Health { day, json } => health(&library, &settings, day.as_deref(), *json),
             Command::Dream { day } => {
                 let day = lokalbot_engine::dreaming::validated_day(

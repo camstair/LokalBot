@@ -198,7 +198,17 @@ impl RememberedPeople {
                     .child(lokalbot_i18n::format(
                         "{count} confirmed recording(s) · Profile {id}",
                         &[
-                            ("count", person.profile.contributions.len().to_string()),
+                            (
+                                "count",
+                                person
+                                    .profile
+                                    .contributions
+                                    .iter()
+                                    .map(|c| c.meeting_id)
+                                    .collect::<std::collections::BTreeSet<_>>()
+                                    .len()
+                                    .to_string(),
+                            ),
                             ("id", short),
                         ],
                     )),
@@ -269,6 +279,19 @@ impl Render for RememberedPeople {
                             .label(lokalbot_i18n::tr("Clear all"))
                             .disabled(self.people.is_empty() || self.busy)
                             .on_click(cx.listener(|this, _, window, cx| this.forget(None, window, cx))),
+                    )
+                    .child(
+                        Button::new("people-backfill")
+                            .outline()
+                            .label("Check saved meetings")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.data.update(cx, |data, cx| {
+                                    data.request(crate::state::AppEvent::LearnSpeakerVoices, cx);
+                                });
+                                this.error = Some("Checking eligible saved meetings in the background. Reopen this list to see changes.".into());
+                                cx.notify();
+                            })),
                     )
                     .child(div().flex_1())
                     .child(

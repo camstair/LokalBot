@@ -1,0 +1,81 @@
+# Local voice profile pilot (LB-VOICEPROFILE-1)
+
+Only use an isolated portable library. Do not replace the normal install.
+The pilot changes remembered voice matching, not diarization or transcription.
+All recognition and profile work stays local.
+
+## What changed
+
+- Compatible profiles with the same normalized name resolve to one stable
+  profile. Use distinct names for different people. Explicit local-user
+  conflicts are not merged and that ambiguous name is not matched in call audio.
+- Profiles keep independent, confirmed chunks rather than one average per
+  label. A confirmed label can contribute even if it has fewer than three
+  clips; a new model needs at least three agreeing clips and an agreeing majority.
+  Overlapping, silent, heavily clipped, nonfinite and inconsistent examples
+  are excluded by the capture, selection or matching stages. No SNR estimator.
+- The authenticated profile format is still version 1 with a backward-readable
+  optional review-mask field. Existing same-name records coalesce in memory and
+  are saved as one on a profile write. Legacy centroids remain a fallback
+  until enough individual clips exist. Keep a sealed backup with its existing
+  local credential store; do not upload it or the key. An older build is not
+  guaranteed to honor the new optional masks.
+- Normal manual names feed local memory. Review corrections can contribute
+  eligible system-audio clips; a per-turn correction overrides its label.
+  Any old training clip overlapping the reviewed span is suppressed rather
+  than relabeled by guess. Clearing an override restores the remaining review
+  or original contribution. Existing historical review sidecars are not
+  imported automatically; a new review save applies the current review.
+- Under **Settings → Meetings → Manage remembered people**, **Check saved
+  meetings** queues the saved-name backfill, including replacing eligible
+  legacy centroids from still-available evidence. Reopen after the worker
+  has finished. Old aliases without a confirmed origin must be confirmed
+  again; the job does not assume they were human decisions. Insufficient or
+  missing evidence remains untrained. Each profile retains up to 24 recent
+  contributions; this is a bounded local pilot, not an unlimited archive.
+- The normal default is still suggestions. Automatic application in newly
+  processed meetings can be enabled for the isolated pilot by setting
+  `LOKALBOT_EXPERIMENTAL_VOICE_AUTO=1` for that process. It applies only the
+  existing automatic tier (at least three agreeing query clips totaling
+  15 seconds, score at least 0.70, margin at least 0.15). It excludes the
+  target meeting from the profile. Guesses never train the profile.
+- A missed interruption without its own row cannot be recovered here. This
+  pilot does not re-cut or re-cluster the recording or guess at isolated
+  two-word turns. It preserves the existing segmentation and thresholds.
+  Compare stock and pilot at the same spots separately before claiming
+  segmentation parity with stock.
+
+## Read-only held-out replay
+
+Close the portable app after the queue has finished. Use the same Windows
+account so the existing local credential is available. The aggregate-only
+report does not include names, IDs, timestamps, audio, text or embeddings.
+
+```powershell
+Start-Process -Wait -FilePath '.\LokalBot.exe' -ArgumentList '--lokalbot-storage-root "C:\Test\LokalBot-copy" --voice-evaluate --voice-target "Name on this PC" --voice-report "C:\Test\voice-folds.json"'
+```
+
+The output path must not already exist. The command does not reprocess audio
+or persist predictions, and it requires an explicit non-default root. Each
+fold removes all profile contributions from the held-out meeting before
+predicting. Scoring uses confirmed normal-dialog labels only; planned
+per-turn ground truth and independent listening remain separate. A wrong label
+in the reference will make its entire row count unreliable. “Turns” below
+are existing transcript rows inherited from a label prediction, not independent
+acoustic predictions. An empty fold list means no usable confirmed reference,
+not a pass. Some people only appear in one source meeting, so their held-out
+fold cannot test known-person recall for them.
+
+For the target, report `targetCorrectTurns / targetTurns` and
+`falseTargetTurns / otherReferenceTurns`, with counts and abstentions.
+Check the candidate targets of 90% recall and at most 3% false target
+attribution, not a publication guarantee. With only a few meetings, report
+every fold, not just pooled percentages. `distinctAfter` is the simulation's
+display-name count with abstained labels still separate, not a diarization score.
+Also spot-check a short existing turn, a quiet voice and a frequent turn;
+do not use count reduction or unchanged boundaries as proof of correctness.
+
+Before broader testing: confirm review playback; clear a review override
+and reopen; verify remembered voices show one entry for a compatible duplicate;
+try a new *confirmed* name after a one-clip label; verify forget and correction
+do not leave that clip in the old person's active model. Return aggregates only.

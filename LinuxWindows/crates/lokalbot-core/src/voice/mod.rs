@@ -1,4 +1,6 @@
+mod evaluation;
 mod evidence;
+pub use evaluation::{evaluate, profiles_without_meeting};
 mod matcher;
 mod resolver;
 mod service;
@@ -142,7 +144,7 @@ pub fn name_key(name: &str) -> String {
         .filter(|c| !is_combining_mark(*c))
         .collect::<String>()
         .to_lowercase();
-    folded.trim().to_string()
+    folded.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,12 +426,29 @@ pub struct VoiceProfile {
     pub model: String,
 }
 
+/// A manual review row or whole-label decision. Never constructed from
+/// suggestions or prior automatic names.
+#[derive(Clone, Debug)]
+pub struct ReviewedTurn {
+    pub label: String,
+    pub range: TurnAnchor,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewMask {
+    pub label: String,
+    pub range: TurnAnchor,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileDatabase {
     pub schema_version: u32,
     pub revision: u64,
     pub profiles: Vec<VoiceProfile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub review_masks: std::collections::BTreeMap<Uuid, Vec<ReviewMask>>,
     #[serde(with = "uuid_set")]
     pub forgotten_profiles: BTreeSet<Uuid>,
     #[serde(with = "uuid_set")]
@@ -444,6 +463,7 @@ impl Default for ProfileDatabase {
             schema_version: 1,
             revision: 0,
             profiles: Vec::new(),
+            review_masks: Default::default(),
             forgotten_profiles: BTreeSet::new(),
             deleted_meetings: BTreeSet::new(),
             revoked_decision_ids: BTreeSet::new(),

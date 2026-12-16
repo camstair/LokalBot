@@ -17,7 +17,10 @@ use lokalbot_core::{Library, Meeting, Transcript};
 use crate::Shared;
 use crate::pipeline::Pipeline;
 
-pub const NAME_SPEAKERS_AUTOMATICALLY: bool = false;
+/// Experimental; enable only in an isolated, evaluated library.
+pub fn name_speakers_automatically() -> bool {
+    std::env::var("LOKALBOT_EXPERIMENTAL_VOICE_AUTO").as_deref() == Ok("1")
+}
 
 const FIRST_LEARNING_DELAY: Duration = Duration::from_secs(60);
 const LEARNING_DELAY: Duration = Duration::from_secs(2);

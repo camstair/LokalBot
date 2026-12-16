@@ -11,7 +11,7 @@ pub mod call {
     pub const SUGGESTED_SCORE: f64 = 0.60;
     pub const AUTOMATIC_SCORE: f64 = 0.70;
     pub const AUTOMATIC_MARGIN: f64 = 0.15;
-    pub const POLICY_VERSION: &str = "call-voiceprint-1";
+    pub const POLICY_VERSION: &str = "call-voiceprint-pooled-2";
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,8 +44,12 @@ pub fn cosine(lhs: &[f32], rhs: &[f32]) -> f64 {
     let (Some(a), Some(b)) = (normalized(lhs), normalized(rhs)) else {
         return -1.0;
     };
+    dot_unit(&a, &b)
+}
+
+fn dot_unit(a: &[f32], b: &[f32]) -> f64 {
     a.iter()
-        .zip(&b)
+        .zip(b)
         .map(|(x, y)| f64::from(*x) * f64::from(*y))
         .sum()
 }
@@ -92,26 +96,54 @@ fn call_voiceprint(profile: &VoiceProfile) -> Option<Voiceprint> {
     if profile.model != VOICE_MODEL {
         return None;
     }
-    let mut meetings: Vec<Vec<f32>> = Vec::new();
-    for contribution in &profile.contributions {
-        let samples: Vec<VoiceSample> = contribution
-            .samples
-            .iter()
-            .filter(|s| s.resolved_source() == AttributionSource::System)
-            .cloned()
-            .collect();
-        if samples.is_empty() {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut vectors = Vec::new();
+    let mut legacy = Vec::new();
+    for c in &profile.contributions {
+        // Old records retained one example and a label centroid. Do not count
+        // the centroid as independent evidence when real samples are present.
+        if c.voiceprint.is_some() && c.samples.len() == 1 {
+            if c.samples[0].resolved_source() == AttributionSource::System
+                && let Some(v) = c.voiceprint.as_ref().and_then(|v| normalized(v))
+            {
+                legacy.push(v);
+            }
             continue;
         }
-        let vector = contribution
-            .voiceprint
-            .clone()
-            .or_else(|| sample_voiceprint(&samples).map(|p| p.vector));
-        if let Some(vector) = vector {
-            meetings.push(vector);
+        for sample in &c.samples {
+            if sample.model == VOICE_MODEL
+                && sample.resolved_source() == AttributionSource::System
+                && sample.range.is_valid()
+                && sample.range.duration() >= 3.0
+                && let Some(v) = normalized(&sample.vector)
+                && seen.insert((
+                    c.meeting_id,
+                    &c.audio_revision,
+                    sample.range.start.to_bits(),
+                    sample.range.end.to_bits(),
+                ))
+            {
+                vectors.push(v);
+            }
         }
     }
-    voiceprint(&meetings.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    if vectors.len() < 3 {
+        // Compatibility only: do not promote a new one-clip review to a model.
+        return voiceprint(&legacy.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    }
+    // Require an agreeing majority, not merely proximity to a mean between
+    // two incompatible speakers. Score normalized embeddings without reallocating.
+    let neighborhood = |seed: &[f32]| vectors.iter().filter(|v| dot_unit(seed, v) >= 0.75).count();
+    let seed = vectors.iter().max_by_key(|v| neighborhood(v))?;
+    let clean: Vec<_> = vectors
+        .iter()
+        .filter(|v| dot_unit(seed, v) >= 0.75)
+        .map(Vec::as_slice)
+        .collect();
+    if clean.len() < 3 || clean.len() * 2 <= vectors.len() {
+        return None;
+    }
+    voiceprint(&clean)
 }
 
 pub fn eligible(samples: &[VoiceSample], turns: &[AudioTurn], speaker: &str) -> Vec<VoiceSample> {
@@ -237,6 +269,27 @@ pub fn can_enroll(samples: &[VoiceSample]) -> bool {
         || sample_voiceprint(samples).is_some_and(|p| p.consistency >= call::MINIMUM_CONSISTENCY)
 }
 
+pub(super) fn can_contribute(samples: &[VoiceSample]) -> bool {
+    can_enroll(samples)
+        || (!samples.is_empty()
+            && samples.len() <= call::SAMPLE_LIMIT
+            && samples.iter().all(|s| {
+                s.resolved_source() == AttributionSource::System
+                    && s.speaker == samples[0].speaker
+                    && s.range.is_valid()
+                    && s.range.duration() >= 3.0
+                    && s.model == VOICE_MODEL
+                    && normalized(&s.vector).is_some()
+            })
+            && samples.iter().enumerate().all(|(i, s)| {
+                samples[i + 1..]
+                    .iter()
+                    .all(|o| s.range.overlap(&o.range) == 0.0)
+            })
+            && sample_voiceprint(samples)
+                .is_some_and(|p| p.consistency >= call::MINIMUM_CONSISTENCY))
+}
+
 pub fn matches(samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Vec<NameMatch> {
     if samples.is_empty()
         || samples.iter().any(|s| {
@@ -250,7 +303,7 @@ pub fn matches(samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Vec<NameMa
         return Vec::new();
     }
     if domain == AttributionSource::System {
-        return call_matches(samples, profiles);
+        return CallModels::new(profiles).identify(samples);
     }
     let mut scored: Vec<(&VoiceProfile, f64, f64)> = Vec::new();
     for profile in profiles.iter().filter(|p| p.model == VOICE_MODEL) {
@@ -292,7 +345,36 @@ pub fn matches(samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Vec<NameMa
         .collect()
 }
 
-fn call_matches(samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Vec<NameMatch> {
+pub(super) struct CallModels<'a>(Vec<(&'a VoiceProfile, Voiceprint)>);
+
+impl<'a> CallModels<'a> {
+    pub(super) fn new(profiles: &'a [VoiceProfile]) -> Self {
+        Self(
+            profiles
+                .iter()
+                .filter_map(|profile| {
+                    if profiles
+                        .iter()
+                        .filter(|p| {
+                            p.model == profile.model && name_key(&p.name) == name_key(&profile.name)
+                        })
+                        .count()
+                        != 1
+                    {
+                        return None;
+                    }
+                    Some((profile, call_voiceprint(profile)?))
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn identify(&self, samples: &[VoiceSample]) -> Vec<NameMatch> {
+        call_matches(samples, self)
+    }
+}
+
+fn call_matches(samples: &[VoiceSample], models: &CallModels<'_>) -> Vec<NameMatch> {
     if samples.len() < 2 {
         return Vec::new();
     }
@@ -301,12 +383,10 @@ fn call_matches(samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Vec<NameM
     else {
         return Vec::new();
     };
-    let mut scored: Vec<(&VoiceProfile, f64)> = profiles
+    let mut scored: Vec<(&VoiceProfile, f64)> = models
+        .0
         .iter()
-        .filter_map(|profile| {
-            let remembered = call_voiceprint(profile)?;
-            Some((profile, cosine(&query.vector, &remembered.vector)))
-        })
+        .map(|(profile, remembered)| (*profile, cosine(&query.vector, &remembered.vector)))
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     let seconds: f64 = samples.iter().map(|s| s.range.duration()).sum();

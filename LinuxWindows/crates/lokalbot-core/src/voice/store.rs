@@ -14,15 +14,16 @@ use crate::model::{AttributionSource, Meeting};
 
 use super::{
     Assignment, Contribution, Decision, DecisionAction, EVIDENCE_FOLDER, IDENTITY_FILE,
-    IdentityState, PROFILES_FILE, ProfileDatabase, VOICE_MODEL, VoiceProfile, VoiceSample,
-    can_enroll, matcher,
+    IdentityState, PROFILES_FILE, ProfileDatabase, ReviewMask, ReviewedTurn, VOICE_MODEL,
+    VoiceProfile, VoiceSample, matcher::can_contribute,
 };
 
 const NONCE_BYTES: usize = 12;
 const MAXIMUM_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAXIMUM_DECISIONS: usize = 512;
 const MAXIMUM_PROFILES: usize = 250;
-const MAXIMUM_CONTRIBUTIONS: usize = 8;
+const MAXIMUM_CONTRIBUTIONS: usize = 24;
+const REVIEW_REVISION_PREFIX: &str = "confirmed-review:";
 
 #[derive(Debug, thiserror::Error)]
 pub enum Failure {
@@ -127,6 +128,9 @@ impl Store {
 
     fn write<T: Serialize>(&self, value: &T, relative: &str) -> Result<(), Failure> {
         let sealed = self.seal(value, relative)?;
+        if sealed.len() as u64 > MAXIMUM_FILE_BYTES {
+            return Err(Failure::TooLarge);
+        }
         crate::library::write_atomic(&self.root.join(relative), &sealed)?;
         Ok(())
     }
@@ -287,16 +291,183 @@ impl Store {
     }
 
     fn profiles_inner(&self) -> Result<ProfileDatabase, Failure> {
-        let database: ProfileDatabase = self.read(PROFILES_FILE)?.unwrap_or_default();
+        let mut database: ProfileDatabase = self.read(PROFILES_FILE)?.unwrap_or_default();
         if database.schema_version != 1 {
             return Err(Failure::Corrupt);
         }
+        consolidate_profiles(&mut database);
         Ok(database)
     }
 
     pub fn profiles(&self) -> Result<ProfileDatabase, Failure> {
         let _guard = self.lock.lock();
-        self.profiles_inner()
+        let mut db = self.profiles_inner()?;
+        let masks = &db.review_masks;
+        for profile in &mut db.profiles {
+            for contribution in &mut profile.contributions {
+                if contribution
+                    .audio_revision
+                    .starts_with(REVIEW_REVISION_PREFIX)
+                {
+                    continue;
+                }
+                let Some(reviewed) = masks.get(&contribution.meeting_id) else {
+                    continue;
+                };
+                let conflict = |sample: &VoiceSample| {
+                    reviewed.iter().any(|r| {
+                        sample.resolved_source() == AttributionSource::System
+                            && r.range.overlap(&sample.range) > 0.02
+                    })
+                };
+                let invalid_legacy = contribution.voiceprint.is_some()
+                    && contribution
+                        .samples
+                        .iter()
+                        .any(|s| reviewed.iter().any(|r| r.label == s.speaker));
+                if invalid_legacy {
+                    contribution.voiceprint = None;
+                    contribution.samples.clear();
+                } else {
+                    contribution.samples.retain(|s| !conflict(s));
+                }
+            }
+            profile.contributions.retain(|c| !c.samples.is_empty());
+        }
+        db.profiles.retain(|p| !p.contributions.is_empty());
+        Ok(db)
+    }
+
+    pub fn replace_review(
+        &self,
+        meeting: &Meeting,
+        expected_revision: u64,
+        reviewed: &[ReviewedTurn],
+    ) -> Result<usize, Failure> {
+        let deleted = self.lock.lock();
+        let state = self.state_inner(meeting, &deleted)?;
+        let mut database = self.profiles_inner()?;
+        if state.revision != expected_revision
+            || meeting.is_sample()
+            || meeting.is_live()
+            || database.deleted_meetings.contains(&meeting.id)
+        {
+            return Err(Failure::Stale);
+        }
+        let old: Vec<_> = database
+            .profiles
+            .iter()
+            .flat_map(|p| &p.contributions)
+            .filter(|c| {
+                c.meeting_id == meeting.id && c.audio_revision.starts_with(REVIEW_REVISION_PREFIX)
+            })
+            .map(|c| (c.speaker_id, c.decision_id))
+            .collect();
+        for p in &mut database.profiles {
+            p.contributions
+                .retain(|c| !old.contains(&(c.speaker_id, c.decision_id)));
+        }
+        let mut valid = Vec::new();
+        for item in reviewed.iter().filter(|r| r.range.is_valid()) {
+            if state.timeline.iter().any(|t| {
+                t.speaker == item.label
+                    && t.resolved_source() == AttributionSource::System
+                    && t.range.overlap(&item.range) >= item.range.duration() * 0.95
+            }) && let Some(name) = self.safe_name(&item.name)
+            {
+                valid.push((item, name));
+            }
+        }
+        database.review_masks.remove(&meeting.id);
+        if !valid.is_empty() {
+            database.review_masks.insert(
+                meeting.id,
+                valid
+                    .iter()
+                    .map(|(r, _)| ReviewMask {
+                        label: r.label.clone(),
+                        range: r.range,
+                    })
+                    .collect(),
+            );
+        }
+        let turns = state
+            .acoustic_timeline
+            .as_deref()
+            .filter(|t| !t.is_empty())
+            .unwrap_or(&state.timeline);
+        let mut grouped: std::collections::BTreeMap<String, (String, Vec<VoiceSample>)> =
+            Default::default();
+        let labels: BTreeSet<_> = valid.iter().map(|(r, _)| r.label.as_str()).collect();
+        for label in labels {
+            for sample in super::eligible(&state.voice_samples, turns, label) {
+                if sample.resolved_source() != AttributionSource::System {
+                    continue;
+                }
+                let overlaps: Vec<_> = valid
+                    .iter()
+                    .filter(|(r, _)| r.label == label && r.range.overlap(&sample.range) > 0.0)
+                    .collect();
+                let Some((_, name)) = overlaps.first().copied() else {
+                    continue;
+                };
+                let key = super::name_key(name);
+                if overlaps.iter().any(|(_, n)| super::name_key(n) != key) {
+                    continue;
+                }
+                let covered: f64 = super::union(overlaps.iter().map(|(r, _)| r.range))
+                    .iter()
+                    .map(|r| r.overlap(&sample.range))
+                    .sum();
+                if covered < sample.range.duration() * 0.95 {
+                    continue;
+                }
+                grouped
+                    .entry(key)
+                    .or_insert_with(|| (name.clone(), Vec::new()))
+                    .1
+                    .push(sample);
+            }
+        }
+        let mut count = 0;
+        for (name, mut samples) in grouped.into_values() {
+            samples.retain(|s| {
+                !database.revoked_decision_ids.contains(&review_id(
+                    meeting.id,
+                    &name,
+                    std::slice::from_ref(s),
+                ))
+            });
+            if samples.is_empty() {
+                continue;
+            }
+            samples.sort_by(|a, b| b.range.duration().total_cmp(&a.range.duration()));
+            samples.truncate(super::call::SAMPLE_LIMIT);
+            let id = review_id(meeting.id, &name, &samples);
+            if database.revoked_decision_ids.contains(&id) {
+                continue;
+            }
+            count += samples.len();
+            Self::add_to_database(
+                Contribution {
+                    meeting_id: meeting.id,
+                    speaker_id: id,
+                    decision_id: id,
+                    audio_revision: format!("{REVIEW_REVISION_PREFIX}{}", state.audio_revision),
+                    confirmed_at: Utc::now(),
+                    samples,
+                    voiceprint: None,
+                },
+                &name,
+                None,
+                None,
+                &mut database,
+            )?;
+        }
+        database.profiles.retain(|p| !p.contributions.is_empty());
+        database.revision += 1;
+        self.write(&database, PROFILES_FILE)?;
+        Ok(count)
     }
 
     pub fn enroll(
@@ -327,7 +498,7 @@ impl Store {
                     && !database.revoked_decision_ids.contains(&decision.id)
                     && assignment.origin.is_protected()
                     && allowed
-                    && can_enroll(samples) =>
+                    && can_contribute(samples) =>
             {
                 name
             }
@@ -377,11 +548,12 @@ impl Store {
         let Some(assignment) = durable.assignments.iter().find(|a| a.id == assignment_id) else {
             return Err(Failure::Stale);
         };
-        let Some(name) = assignment
-            .name
-            .clone()
-            .filter(|_| assignment.origin.is_protected() && !assignment.automatic_disabled)
-        else {
+        let Some(name) = assignment.name.clone().filter(|_| {
+            matches!(
+                assignment.origin,
+                super::Origin::UserConfirmed | super::Origin::UserCorrected
+            ) && !assignment.automatic_disabled
+        }) else {
             return Err(Failure::Stale);
         };
         let decision = durable
@@ -395,18 +567,26 @@ impl Store {
             return Err(Failure::Stale);
         }
         let decision_id = decision.map_or(assignment_id, |d| d.id);
-        if let Some(existing) = database.profiles.iter().find(|p| {
-            p.contributions.iter().any(|c| {
-                c.decision_id == decision_id
-                    || (c.meeting_id == meeting.id && c.speaker_id == assignment_id)
-            })
-        }) {
-            return Ok(existing.id);
+        let existing = database.profiles.iter().find_map(|p| {
+            p.contributions
+                .iter()
+                .find(|c| {
+                    c.decision_id == decision_id
+                        || (c.meeting_id == meeting.id && c.speaker_id == assignment_id)
+                })
+                .map(|c| (p.id, c.voiceprint.is_some(), super::name_key(&p.name)))
+        });
+        let mut profile_id = profile_id;
+        if let Some((id, legacy, key)) = existing {
+            if !legacy || key != super::name_key(&name) {
+                return Ok(id);
+            }
+            profile_id = Some(id);
         }
         if database.revision != expected_database_revision
             || database.deleted_meetings.contains(&meeting.id)
             || database.revoked_decision_ids.contains(&decision_id)
-            || !can_enroll(samples)
+            || !can_contribute(samples)
         {
             return Err(Failure::Stale);
         }
@@ -424,7 +604,37 @@ impl Store {
         profile_id: Option<Uuid>,
         database: &mut ProfileDatabase,
     ) -> Result<Uuid, Failure> {
-        let target = profile_id.unwrap_or_else(Uuid::new_v4);
+        let target =
+            Self::add_to_database(contribution, name, is_local_user, profile_id, database)?;
+        self.write(&*database, PROFILES_FILE)?;
+        Ok(target)
+    }
+
+    fn add_to_database(
+        contribution: Contribution,
+        name: &str,
+        is_local_user: Option<bool>,
+        profile_id: Option<Uuid>,
+        database: &mut ProfileDatabase,
+    ) -> Result<Uuid, Failure> {
+        let key = super::name_key(name);
+        if profile_id.is_some_and(|id| database.forgotten_profiles.contains(&id)) {
+            return Err(Failure::Deleted);
+        }
+        let profile_id = profile_id.filter(|id| {
+            database
+                .profiles
+                .iter()
+                .any(|p| p.id == *id && super::name_key(&p.name) == key)
+        });
+        let named = database
+            .profiles
+            .iter()
+            .find(|p| p.model == VOICE_MODEL && super::name_key(&p.name) == key);
+        let target = named
+            .map(|p| p.id)
+            .or(profile_id)
+            .unwrap_or_else(Uuid::new_v4);
         if database.forgotten_profiles.contains(&target) {
             return Err(Failure::Deleted);
         }
@@ -470,7 +680,6 @@ impl Store {
             });
         }
         database.revision += 1;
-        self.write(&*database, PROFILES_FILE)?;
         Ok(target)
     }
 
@@ -484,7 +693,37 @@ impl Store {
         let mut database = self.profiles_inner()?;
         if deleting_meeting {
             database.deleted_meetings.insert(meeting_id);
+            database.review_masks.remove(&meeting_id);
             deleted.insert(meeting_id);
+        }
+        if let Some(id) = speaker_id {
+            // A direct name correction takes precedence over previous review
+            // evidence for the same original label.
+            if let Some(label) = database
+                .profiles
+                .iter()
+                .flat_map(|p| &p.contributions)
+                .find(|c| c.meeting_id == meeting_id && c.speaker_id == id)
+                .and_then(|c| c.samples.first())
+                .map(|s| s.speaker.clone())
+            {
+                for contribution in database
+                    .profiles
+                    .iter_mut()
+                    .flat_map(|p| &mut p.contributions)
+                {
+                    if contribution.meeting_id == meeting_id
+                        && contribution
+                            .audio_revision
+                            .starts_with(REVIEW_REVISION_PREFIX)
+                    {
+                        contribution.samples.retain(|s| s.speaker != label);
+                    }
+                }
+                if let Some(masks) = database.review_masks.get_mut(&meeting_id) {
+                    masks.retain(|m| m.label != label);
+                }
+            }
         }
         let is_target = |c: &Contribution| {
             c.meeting_id == meeting_id && speaker_id.is_none_or(|s| s == c.speaker_id)
@@ -522,12 +761,23 @@ impl Store {
             Some(id) => vec![id],
             None => database.profiles.iter().map(|p| p.id).collect(),
         };
-        let revoked: Vec<Uuid> = database
-            .profiles
-            .iter()
-            .filter(|p| ids.contains(&p.id))
-            .flat_map(|p| p.contributions.iter().map(|c| c.decision_id))
-            .collect();
+        let mut revoked = Vec::new();
+        for person in database.profiles.iter().filter(|p| ids.contains(&p.id)) {
+            for c in &person.contributions {
+                revoked.push(c.decision_id);
+                if c.audio_revision.starts_with(REVIEW_REVISION_PREFIX) {
+                    for name in person
+                        .confirmed_names
+                        .iter()
+                        .chain(std::iter::once(&person.name))
+                    {
+                        revoked.extend(c.samples.iter().map(|sample| {
+                            review_id(c.meeting_id, name, std::slice::from_ref(sample))
+                        }));
+                    }
+                }
+            }
+        }
         database.revoked_decision_ids.extend(revoked);
         database.forgotten_profiles.extend(ids.iter().copied());
         database.profiles.retain(|p| !ids.contains(&p.id));
@@ -547,6 +797,7 @@ impl Store {
         profile.name = name.clone();
         profile.confirmed_names.push(name);
         profile.revision += 1;
+        consolidate_profiles(&mut database);
         database.revision += 1;
         self.write(&database, PROFILES_FILE)
     }
@@ -556,6 +807,65 @@ impl Store {
     }
 }
 
+// Keep the existing authenticated file format. Compatible duplicate names are
+// combined on read and committed atomically on the next profile write.
+fn consolidate_profiles(database: &mut ProfileDatabase) {
+    database
+        .profiles
+        .sort_by_key(|p| (super::name_key(&p.name), p.model.clone(), p.id));
+    let mut merged: Vec<VoiceProfile> = Vec::new();
+    for mut profile in std::mem::take(&mut database.profiles) {
+        let key = super::name_key(&profile.name);
+        if let Some(target) = merged.iter_mut().find(|p| {
+            super::name_key(&p.name) == key
+                && p.model == profile.model
+                && !matches!((p.is_local_user, profile.is_local_user),
+                    (Some(a), Some(b)) if a != b)
+        }) {
+            target.is_local_user = target.is_local_user.or(profile.is_local_user);
+            target.confirmed_names.append(&mut profile.confirmed_names);
+            target.confirmed_names.sort();
+            target.confirmed_names.dedup();
+            target.contributions.append(&mut profile.contributions);
+            target
+                .contributions
+                .sort_by_key(|c| (c.confirmed_at, c.decision_id));
+            let mut seen = BTreeSet::new();
+            target.contributions.reverse();
+            target
+                .contributions
+                .retain(|c| seen.insert((c.meeting_id, c.speaker_id)));
+            target.contributions.reverse();
+            let extra = target
+                .contributions
+                .len()
+                .saturating_sub(MAXIMUM_CONTRIBUTIONS);
+            target.contributions.drain(..extra);
+            target.revision = target.revision.max(profile.revision).saturating_add(1);
+            database.forgotten_profiles.insert(profile.id);
+        } else {
+            merged.push(profile);
+        }
+    }
+    database.profiles = merged;
+}
+
+fn review_id(meeting: Uuid, name: &str, samples: &[VoiceSample]) -> Uuid {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"voice-review-v1");
+    digest.update(meeting.as_bytes());
+    digest.update(super::name_key(name).as_bytes());
+    for sample in samples {
+        digest.update(sample.range.start.to_bits().to_le_bytes());
+        digest.update(sample.range.end.to_bits().to_le_bytes());
+    }
+    let hash = digest.finalize();
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    Uuid::from_bytes(id)
+}
+
 fn contribution(
     meeting: &Meeting,
     assignment: &Assignment,
@@ -563,24 +873,13 @@ fn contribution(
     confirmed_at: DateTime<Utc>,
     samples: &[VoiceSample],
 ) -> Contribution {
-    let is_call = samples
-        .first()
-        .is_none_or(|s| s.resolved_source() == AttributionSource::System);
     Contribution {
         meeting_id: meeting.id,
         audio_revision: assignment.audio_revision.clone(),
         speaker_id: assignment.id,
         decision_id,
         confirmed_at,
-        samples: samples
-            .iter()
-            .take(if is_call { 1 } else { 8 })
-            .cloned()
-            .collect(),
-        voiceprint: if is_call {
-            matcher::sample_voiceprint(samples).map(|p| p.vector)
-        } else {
-            None
-        },
+        samples: samples.to_vec(),
+        voiceprint: None,
     }
 }

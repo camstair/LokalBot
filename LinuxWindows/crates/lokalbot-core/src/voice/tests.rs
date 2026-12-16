@@ -307,10 +307,10 @@ fn naming_teaches_a_voice_and_a_later_meeting_is_named_with_undo() {
     assert_eq!(people[0].model, VOICE_MODEL);
     assert_eq!(
         people[0].contributions[0].samples.len(),
-        1,
-        "one chunk plus the average"
+        4,
+        "all independent chunks"
     );
-    assert!(people[0].contributions[0].voiceprint.is_some());
+    assert!(people[0].contributions[0].voiceprint.is_none());
 
     let second = meeting(&library);
     let later = call_transcript("them 2");
@@ -576,7 +576,7 @@ fn evidence_expires_but_names_stay() {
 }
 
 #[test]
-fn enrollment_needs_three_turns_totaling_fifteen_seconds() {
+fn enrollment_can_keep_two_confirmed_turns_without_matching() {
     let (_dir, library) = library();
     let memory = memory(&library);
     let first = meeting(&library);
@@ -607,13 +607,9 @@ fn enrollment_needs_three_turns_totaling_fifteen_seconds() {
             &saved,
         )
         .unwrap();
-    assert!(memory.profiles().unwrap().is_empty());
-    assert!(
-        memory
-            .notice()
-            .unwrap()
-            .contains("three separate clear turns")
-    );
+    let profiles = memory.profiles().unwrap();
+    assert_eq!(profiles[0].contributions[0].samples.len(), 2);
+    assert!(matches(&call_samples("them 2", 3), &profiles).is_empty());
 }
 
 #[test]
@@ -883,4 +879,132 @@ fn suggesting_only_leaves_names_to_a_person_and_a_strong_match_is_recognized() {
         .unwrap();
     assert_eq!(applied.speaker_aliases["them 1"], "Ana");
     assert_eq!(memory.profiles().unwrap()[0].contributions.len(), 2);
+}
+
+#[test]
+fn sparse_confirmed_labels_pool_and_the_holdout_excludes_its_own_clips() {
+    let (_dir, library) = library();
+    let memory = memory(&library);
+    let mut meetings = Vec::new();
+    for name in ["Ada Lane", "  ADA   LANE ", "Ada Lane", "Ada Lane"] {
+        let meeting = meeting(&library);
+        let transcript = call_transcript("them 1");
+        let saved = process(
+            &memory,
+            &meeting,
+            &transcript,
+            call_samples("them 1", 5)[..1].to_vec(),
+        );
+        memory
+            .choose(
+                &Choice::new("them 1", Some(name.into()), DecisionAction::Assign),
+                &meeting,
+                &saved,
+            )
+            .unwrap();
+        meetings.push(meeting);
+    }
+    let people = memory.profiles().unwrap();
+    assert_eq!(people.len(), 1);
+    assert_eq!(people[0].contributions.len(), 4);
+    let train = profiles_without_meeting(&people, meetings[0].id);
+    assert_eq!(train[0].contributions.len(), 3);
+    assert!(
+        train[0]
+            .contributions
+            .iter()
+            .all(|c| c.meeting_id != meetings[0].id)
+    );
+    assert!(
+        matches(&call_samples("them 2", 5), &train)
+            .iter()
+            .any(|m| m.tier == MatchTier::Automatic)
+    );
+
+    let fold = evaluate(
+        &memory.state(&meetings[0]).unwrap(),
+        &people,
+        Some("Ada Lane"),
+    );
+    assert_eq!(fold.target_labels, 1);
+    assert_eq!(
+        fold.target_correct, 0,
+        "one query clip must abstain at the automatic tier"
+    );
+    assert_eq!(fold.abstained, 1);
+}
+
+#[test]
+fn review_masks_an_old_label_and_clearing_restores_its_samples() {
+    let (_dir, library) = library();
+    let memory = memory(&library);
+    let meeting = meeting(&library);
+    let transcript = call_transcript("them 1");
+    let saved = process(&memory, &meeting, &transcript, call_samples("them 1", 3));
+    memory
+        .choose(
+            &Choice::new("them 1", Some("Ada Lane".into()), DecisionAction::Assign),
+            &meeting,
+            &saved,
+        )
+        .unwrap();
+    let store = memory.store().unwrap();
+    let state = store.state(&meeting).unwrap();
+    let clipped = ReviewedTurn {
+        label: "them 1".into(),
+        range: TurnAnchor {
+            start: 2.0,
+            end: 3.0,
+        },
+        name: "Bea Lane".into(),
+    };
+    assert_eq!(
+        store
+            .replace_review(&meeting, state.revision, &[clipped])
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store.profiles().unwrap().profiles[0].contributions[0]
+            .samples
+            .len(),
+        3
+    );
+    store.replace_review(&meeting, state.revision, &[]).unwrap();
+    assert_eq!(
+        store.profiles().unwrap().profiles[0].contributions[0]
+            .samples
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn pooled_voice_rejects_an_outlier_and_abstains_on_an_even_split() {
+    let (_dir, library) = library();
+    let memory = memory(&library);
+    for axis in [3, 3, 9, 9] {
+        let meeting = meeting(&library);
+        let transcript = call_transcript("them 1");
+        let saved = process(&memory, &meeting, &transcript, call_samples("them 1", axis));
+        memory
+            .choose(
+                &Choice::new("them 1", Some("Ada Lane".into()), DecisionAction::Assign),
+                &meeting,
+                &saved,
+            )
+            .unwrap();
+    }
+    let p = memory.profiles().unwrap();
+    assert_eq!(p.len(), 1);
+    assert!(matches(&call_samples("them 2", 3), &p).is_empty());
+    assert!(matches(&call_samples("them 2", 9), &p).is_empty());
+    let mut p = p;
+    p[0].contributions.pop();
+    assert!(
+        matches(&call_samples("them 2", 3), &p)
+            .iter()
+            .any(|m| m.tier == MatchTier::Automatic)
+    );
+    assert!(matches(&call_samples("them 2", 9), &p).is_empty());
 }

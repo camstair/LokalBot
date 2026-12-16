@@ -16,7 +16,7 @@ use super::evidence::MicrophoneEvidence;
 use super::{
     Assignment, AudioTurn, CALL_VOICES_VERSION, Decision, DecisionAction, Failure, IdentityState,
     MatchTier, NameMatch, Origin, Store, TurnAnchor, VoiceProfile, VoiceSample, apply_candidates,
-    can_enroll, eligible, legacy_source, matches, name_key, remap, union,
+    eligible, legacy_source, matcher::can_contribute, matches, name_key, remap, union,
 };
 
 pub fn audio_revision(path: &Path) -> std::io::Result<String> {
@@ -128,8 +128,10 @@ fn projection(state: &IdentityState, transcript: &Transcript) -> Transcript {
 }
 
 fn is_saved_call_name(assignment: &Assignment) -> bool {
-    assignment.origin.is_protected()
-        && assignment.name.is_some()
+    matches!(
+        assignment.origin,
+        Origin::UserConfirmed | Origin::UserCorrected
+    ) && assignment.name.is_some()
         && !assignment.automatic_disabled
         && assignment.is_local_user != Some(true)
         && !assignment.is_unresolved_label()
@@ -173,34 +175,17 @@ pub fn recognized_speakers(
         .collect()
 }
 
-pub fn same_person(name: &str, samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Option<Uuid> {
+pub fn same_person(
+    name: &str,
+    _samples: &[VoiceSample],
+    profiles: &[VoiceProfile],
+) -> Option<Uuid> {
     let key = name_key(name);
-    let named: Vec<VoiceProfile> = profiles
+    let mut matches = profiles
         .iter()
-        .filter(|profile| {
-            profile.model == super::VOICE_MODEL
-                && (name_key(&profile.name) == key
-                    || profile.confirmed_names.iter().any(|n| name_key(n) == key))
-        })
-        .cloned()
-        .collect();
-    if let Some(agreeing) = matches(samples, &named).first().and_then(|m| m.profile_id) {
-        return Some(agreeing);
-    }
-    let domain = samples
-        .first()
-        .map_or(AttributionSource::System, VoiceSample::resolved_source);
-    named
-        .iter()
-        .find(|profile| {
-            !profile.contributions.iter().any(|c| {
-                c.samples
-                    .first()
-                    .map_or(AttributionSource::System, VoiceSample::resolved_source)
-                    == domain
-            })
-        })
-        .map(|p| p.id)
+        .filter(|p| p.model == super::VOICE_MODEL && name_key(&p.name) == key);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first.id)
 }
 
 pub fn summary_needs_refresh(
@@ -364,6 +349,26 @@ impl VoiceMemory {
         self.store()?.state(meeting)
     }
 
+    pub fn update_review_voice(
+        &self,
+        meeting: &Meeting,
+        transcript: &Transcript,
+        reviewed: &[super::ReviewedTurn],
+    ) -> Result<usize, Failure> {
+        let store = self.store()?;
+        let state = store.state(meeting)?;
+        if state.transcript_signature.as_deref() != Some(transcript_signature(transcript).as_str())
+        {
+            return Err(Failure::Stale);
+        }
+        let tracks = self.track_paths(meeting);
+        let revision = recording_revision(tracks.mic.as_deref(), tracks.system.as_deref(), None)?;
+        if revision != state.audio_revision {
+            return Err(Failure::Stale);
+        }
+        store.replace_review(meeting, state.revision, reviewed)
+    }
+
     fn remember_state(&self, state: &IdentityState) {
         let mut latest = self.latest.lock();
         let newer = latest
@@ -508,6 +513,9 @@ impl VoiceMemory {
                     .collect();
                 next.assignments.extend(remap(&legacy, &usable, &audio_rev));
             }
+            // Do not identify a reprocessed meeting from its own recordings.
+            let other_profiles = super::profiles_without_meeting(&database.profiles, meeting.id);
+            let call_models = super::matcher::CallModels::new(&other_profiles);
             let mut groups: BTreeMap<&str, Vec<&AudioTurn>> = BTreeMap::new();
             for turn in &usable {
                 groups.entry(turn.speaker.as_str()).or_default().push(turn);
@@ -526,10 +534,15 @@ impl VoiceMemory {
                 };
                 next.assignments[index].source = speaker_turns.first().map(|t| t.resolved_source());
                 let candidates = if remembered {
-                    matches(
-                        &eligible(&next.voice_samples, &usable, label),
-                        &database.profiles,
-                    )
+                    let samples = eligible(&next.voice_samples, &usable, label);
+                    if samples
+                        .first()
+                        .is_some_and(|s| s.resolved_source() == AttributionSource::System)
+                    {
+                        call_models.identify(&samples)
+                    } else {
+                        matches(&samples, &other_profiles)
+                    }
                 } else {
                     Vec::new()
                 };
@@ -817,7 +830,7 @@ impl VoiceMemory {
             && let Some(name) = assignment.name.as_deref()
         {
             let samples = eligible(&committed.voice_samples, &committed.timeline, &label);
-            if can_enroll(&samples) {
+            if can_contribute(&samples) {
                 let enrolled = store.profiles().and_then(|database| {
                     let target = choice
                         .profile_id
@@ -834,15 +847,10 @@ impl VoiceMemory {
                 if let Err(err) = enrolled {
                     self.note_not_remembered(meeting.id, &err);
                 }
-            } else if !samples.is_empty()
-                || assignment.source == Some(AttributionSource::Microphone)
-            {
+            } else {
                 self.set_notice(
                     meeting.id,
-                    Some(
-                        "Name saved. Remembering this voice needs three separate clear turns totaling 15 seconds."
-                            .into(),
-                    ),
+                    Some("Name saved. No clean voice sample was available to remember.".into()),
                 );
             }
         }
@@ -1016,15 +1024,17 @@ impl VoiceMemory {
             let samples = eligible(&saved.voice_samples, &saved.timeline, &assignment.label);
             let (Some(name), true, Ok(database)) = (
                 assignment.name.as_deref(),
-                can_enroll(&samples),
+                can_contribute(&samples),
                 store.profiles(),
             ) else {
                 continue;
             };
             let known = database.profiles.iter().any(|p| {
-                p.contributions
-                    .iter()
-                    .any(|c| c.meeting_id == meeting.id && c.speaker_id == assignment.id)
+                p.contributions.iter().any(|c| {
+                    c.meeting_id == meeting.id
+                        && c.speaker_id == assignment.id
+                        && c.voiceprint.is_none()
+                })
             });
             if known {
                 continue;
@@ -1069,9 +1079,11 @@ impl VoiceMemory {
             let Ok(saved) = self.state(meeting) else {
                 continue;
             };
-            if saved.call_voices_analyzed.is_some()
-                || !self.has_saved_call_names(&saved, meeting, access)
-            {
+            if !self.has_saved_call_names(&saved, meeting, access) {
+                continue;
+            }
+            if saved.call_voices_analyzed.is_some() {
+                named += self.enroll_saved_names(meeting);
                 continue;
             }
             match self.reidentify(meeting, true, access) {

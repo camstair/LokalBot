@@ -71,6 +71,7 @@ pub(super) struct SpeakerReview {
     corrections: Corrections,
     selected: Option<(usize, Entity<InputState>)>,
     status: String,
+    saving_voice: bool,
 }
 
 fn row_fingerprint(rows: &[TranscriptRow]) -> Result<String> {
@@ -107,6 +108,9 @@ impl MeetingsPage {
     }
 
     pub(super) fn toggle_speaker_review(&mut self, cx: &mut Context<Self>) {
+        if self.speaker_review.as_ref().is_some_and(|r| r.saving_voice) {
+            return;
+        }
         if self.speaker_review.take().is_some() {
             self.transcript_state.remeasure();
             cx.notify();
@@ -123,6 +127,7 @@ impl MeetingsPage {
                 corrections,
                 selected: None,
                 status: String::new(),
+                saving_voice: false,
             })
         });
         match opened {
@@ -191,7 +196,7 @@ impl MeetingsPage {
         let Some((selected, field)) = review.selected.as_ref() else {
             return;
         };
-        if *selected != index {
+        if *selected != index || review.saving_voice {
             return;
         }
         let value = (!clear).then(|| field.read(cx).value().to_string());
@@ -211,12 +216,60 @@ impl MeetingsPage {
         match result {
             Ok(next) => {
                 review.corrections = next;
-                review.status = (if clear {
-                    "Correction removed."
-                } else {
-                    "Saved to this review."
+                review.status = "Review saved. Checking for clean voice samples…".into();
+                let library = self.data.read(cx).library.clone();
+                let meeting = doc.meeting.clone();
+                let transcript = doc.transcript.clone();
+                let path = review.path.clone();
+                let snapshot = review.corrections.clone();
+                let edited: Vec<_> = doc
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        let name = snapshot.name(i, &row.speaker)?;
+                        Some(lokalbot_core::voice::ReviewedTurn {
+                            label: row.speaker.clone(),
+                            range: lokalbot_core::voice::TurnAnchor {
+                                start: row.start,
+                                end: row.end,
+                            },
+                            name: name.to_owned(),
+                        })
+                    })
+                    .collect();
+                // Serialize review writes for this meeting while the encrypted
+                // training update runs. Don't hash or read recordings on the UI thread.
+                review.saving_voice = true;
+                cx.spawn(async move |this, cx| {
+                    let result = cx
+                        .background_spawn(async move {
+                            let memory = lokalbot_engine::voice::memory(&library);
+                            let transcript =
+                                transcript.ok_or(lokalbot_core::voice::Failure::Stale)?;
+                            memory.update_review_voice(&meeting, &transcript, &edited)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(review) = this.speaker_review.as_mut()
+                            && review.path == path
+                            && review.corrections == snapshot
+                        {
+                            review.saving_voice = false;
+                            review.status = match result {
+                                Ok(0) => {
+                                    "Review saved. No eligible clean clips to remember.".into()
+                                }
+                                Ok(n) => format!(
+                                    "Review saved. {n} clean clips linked to remembered voices."
+                                ),
+                                Err(_) => "Review saved. Voice memory could not be updated.".into(),
+                            };
+                            cx.notify();
+                        }
+                    });
                 })
-                .into();
+                .detach();
             }
             Err(err) => review.status = format!("Not saved: {err:#}"),
         }

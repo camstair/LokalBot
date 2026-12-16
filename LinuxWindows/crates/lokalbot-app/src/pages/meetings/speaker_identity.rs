@@ -170,7 +170,7 @@ impl NameSpeakerSheet {
             if assignment.automatic_disabled {
                 out = out
                     .child(Self::caption(
-                        if lokalbot_engine::voice::NAME_SPEAKERS_AUTOMATICALLY {
+                        if lokalbot_engine::voice::name_speakers_automatically() {
                             lokalbot_i18n::tr("Automatic naming is paused for this speaker.")
                         } else {
                             lokalbot_i18n::tr("Voice suggestions are paused for this speaker.")
@@ -183,7 +183,7 @@ impl NameSpeakerSheet {
                             Button::new("speaker-resume")
                                 .outline()
                                 .small()
-                                .label(if lokalbot_engine::voice::NAME_SPEAKERS_AUTOMATICALLY {
+                                .label(if lokalbot_engine::voice::name_speakers_automatically() {
                                     lokalbot_i18n::tr("Resume automatic identification")
                                 } else {
                                     lokalbot_i18n::tr("Resume suggestions")

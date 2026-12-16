@@ -159,6 +159,17 @@ pub fn voice_chunks(turns: &[Turn], source: AttributionSource) -> Vec<VoiceChunk
     kept
 }
 
+// Eliminate broken/silent or heavily clipped PCM before embedding. This is
+// intentionally not an SNR estimate: a quiet talker can still be usable.
+fn usable_voice_pcm(audio: &[f32]) -> bool {
+    if audio.is_empty() || audio.iter().any(|s| !s.is_finite()) {
+        return false;
+    }
+    let peak = audio.iter().map(|s| s.abs()).fold(0.0, f32::max);
+    let clipped = audio.iter().filter(|s| s.abs() >= 0.999).count();
+    peak > 0.0001 && clipped < audio.len().div_ceil(10)
+}
+
 pub fn voice_samples(
     extractor: &VoiceExtractor,
     samples_16k: &[f32],
@@ -178,6 +189,9 @@ pub fn voice_samples(
             .iter()
             .flat_map(|(start, end)| samples_16k[at(*start)..at(*end)].iter().copied())
             .collect();
+        if !usable_voice_pcm(&audio) {
+            continue;
+        }
         let Some(vector) = extractor.embed(&audio) else {
             continue;
         };
@@ -210,6 +224,15 @@ pub fn raw_turns(turns: &[Turn]) -> Vec<(String, TurnAnchor)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_usable_pcm_enters_voice_memory() {
+        assert!(!usable_voice_pcm(&[]));
+        assert!(!usable_voice_pcm(&[0.0; 32]));
+        assert!(!usable_voice_pcm(&[1.0; 32]));
+        assert!(!usable_voice_pcm(&[0.1, f32::NAN]));
+        assert!(usable_voice_pcm(&[0.0, 0.0002, -0.0002]));
+    }
 
     fn turn(start: f64, end: f64, speaker: i32) -> Turn {
         Turn {

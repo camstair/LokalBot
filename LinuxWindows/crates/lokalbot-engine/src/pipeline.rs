@@ -562,7 +562,7 @@ impl Inner {
                 mic: audio.mic.as_deref(),
                 system: audio.system.as_deref(),
                 previous: previous.as_ref(),
-                name_automatically: crate::voice::NAME_SPEAKERS_AUTOMATICALLY,
+                name_automatically: crate::voice::name_speakers_automatically(),
             });
             transcript = match identified {
                 Ok(named) => named,
