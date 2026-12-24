@@ -1,3 +1,5 @@
+mod alias_audit;
+pub use alias_audit::alias_audit;
 mod evaluation;
 mod evidence;
 mod inventory;

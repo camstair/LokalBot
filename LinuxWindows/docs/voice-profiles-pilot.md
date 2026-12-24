@@ -154,3 +154,45 @@ missing identity files and identity read failures are separate; unreadable/inval
 or inaccessible files and is not proof of corruption. No raw evidence leaves
 the application. No training, writing library data, or automatic naming.
 Compare coverage before asking for narrowly targeted new confirmed examples.
+
+### Display-alias reconciliation (read-only)
+
+A displayed speaker name in `transcript.json` (`speakerAliases`) is not necessarily
+a saved human naming decision in sealed identity state. The inventory's unknown
+counts mean **not confirmed in sealed state**, not necessarily unnamed in the UI.
+Older names can be Legacy, calendar/automatic, or saved in the plain transcript
+when a sealed write failed. Existing training and confirmed replay intentionally
+require confirmed/corrected assignments. Do not treat all aliases as trusted,
+even if multiple raw labels happen to share a display name.
+
+Run a separate count-only audit against an isolated snapshot, with the existing
+local key. The operator must designate whether the audited copy is the current
+test state or a frozen backup and verify its file hashes before/after:
+
+```powershell
+Start-Process -Wait -FilePath '.\LokalBot.exe' -ArgumentList '--lokalbot-storage-root "C:\Test\LokalBot-copy" --voice-alias-audit --voice-snapshot current --voice-report "C:\Test\alias-audit-current.json"'
+```
+
+Use `backup` for the frozen backup, not the changed current copy. The snapshot
+field is the operator's designation, not proof of snapshot contents. Do not
+restore or change any library to run this audit. The report contains only
+counts and categorical state alignment; no names, IDs, dates, paths, audio,
+text, or embeddings. It groups aliases by normalized display name internally;
+this measures display grouping, not proof that the labels are the same person.
+Raw transcript row counts are separate from sealed timeline counts, and
+system/microphone/mixed-or-unknown labels are counted separately.
+The generated-notes refresh marker is counted for context only; it signals
+invalidated summaries/outcomes, not the provenance of a speaker alias.
+Confirmed/legacy/automatic agreement, conflict, disabled assignment, unlinked
+state, and alias-only cases are distinguished. Missing/stale signatures are
+not used for candidate comparisons.
+
+The separate `provisionalAliasAgreement` counts matching results against
+unverified display aliases only where transcript signature aligns and label
+is a confirmable system-audio category. It holds out all contributions from
+that meeting, excludes ambiguous, disabled, conflicting and unclear labels,
+and distinguishes model availability, agreement, disagreement and abstention.
+These are **agreement with displayed aliases**, never accuracy/recall/precision
+or proof the assigned names are correct. The original confirmed inventory,
+replay metrics, enrollment logic and thresholds stay unchanged. Do not
+auto-confirm, train, backfill, or change thresholds based on the audit.

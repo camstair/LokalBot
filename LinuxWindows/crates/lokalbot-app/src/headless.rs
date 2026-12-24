@@ -11,6 +11,11 @@ pub enum Command {
         day: Option<String>,
     },
     ExportDiagnostics(std::path::PathBuf),
+    VoiceAliasAudit {
+        explicit_root: bool,
+        snapshot: Option<String>,
+        output: Option<std::path::PathBuf>,
+    },
     VoiceInventory {
         explicit_root: bool,
         output: Option<std::path::PathBuf>,
@@ -30,6 +35,20 @@ pub fn parse(arguments: &[String]) -> Option<Command> {
             .position(|argument| argument == flag)
             .and_then(|index| arguments.get(index + 1))
     };
+    if arguments
+        .iter()
+        .any(|argument| argument == "--voice-alias-audit")
+    {
+        return Some(Command::VoiceAliasAudit {
+            explicit_root: LibraryPaths::root_from_args(arguments).is_some(),
+            snapshot: value("--voice-snapshot")
+                .filter(|s| !s.starts_with("--"))
+                .cloned(),
+            output: value("--voice-report")
+                .filter(|s| !s.starts_with("--"))
+                .map(Into::into),
+        });
+    }
     if arguments
         .iter()
         .any(|argument| argument == "--voice-inventory")
@@ -293,7 +312,130 @@ fn voice_inventory_with_key(
     Ok(())
 }
 
+fn voice_alias_audit(
+    paths: &LibraryPaths,
+    snapshot: &str,
+    output: Option<&std::path::Path>,
+) -> anyhow::Result<()> {
+    let key = lokalbot_engine::secrets::speaker_identity_key(false)?;
+    voice_alias_audit_with_key(paths, snapshot, output, key)
+}
+
+fn voice_alias_audit_with_key(
+    paths: &LibraryPaths,
+    snapshot: &str,
+    output: Option<&std::path::Path>,
+    key: [u8; 32],
+) -> anyhow::Result<()> {
+    use lokalbot_core::voice::{Store, alias_audit};
+    anyhow::ensure!(
+        matches!(snapshot, "current" | "backup"),
+        "invalid snapshot designation"
+    );
+    let library = Library::open_read_only(paths.clone())?;
+    let store = Store::new(paths.root().to_path_buf(), key, |_| false);
+    let profiles = store.profiles()?.profiles;
+    let mut reports = Vec::new();
+    let mut transcript_missing = 0;
+    let mut transcript_unreadable = 0;
+    let mut state_unreadable = 0;
+    let mut meetings_examined = 0;
+    let mut refresh_markers_present = 0;
+    let mut refresh_markers_unreadable = 0;
+    for meeting in library
+        .list_meetings()?
+        .iter()
+        .filter(|m| !m.is_sample() && !m.is_live())
+    {
+        meetings_examined += 1;
+        match std::fs::metadata(
+            library
+                .meeting_dir(meeting)
+                .join(lokalbot_core::library::REFRESH_MARKER),
+        ) {
+            Ok(meta) if meta.is_file() => refresh_markers_present += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => refresh_markers_unreadable += 1,
+        }
+        let transcript = match library.transcript(meeting) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                transcript_missing += 1;
+                continue;
+            }
+            Err(_) => {
+                transcript_unreadable += 1;
+                continue;
+            }
+        };
+        let state = match store.state(meeting) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                state_unreadable += 1;
+                None
+            }
+        };
+        reports.push(alias_audit(&transcript, state.as_ref(), &profiles));
+    }
+    let report = serde_json::to_string_pretty(&serde_json::json!({
+        "method": "display alias reconciliation; provisional agreement is not confirmed accuracy",
+        "operatorDesignatedSnapshot": snapshot,
+        "meetingsExamined": meetings_examined,
+        "transcriptsMissing": transcript_missing,
+        "transcriptsUnreadable": transcript_unreadable,
+        "identityStatesUnreadable": state_unreadable,
+        "profileCount": profiles.len(),
+        "refreshMarkersPresent": refresh_markers_present,
+        "refreshMarkersUnreadable": refresh_markers_unreadable,
+        "meetings": reports
+    }))?;
+    if let Some(output) = output {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(output)?;
+        file.write_all(report.as_bytes())?;
+    } else {
+        println!("{report}");
+    }
+    Ok(())
+}
+
 pub fn run(command: &Command, paths: &LibraryPaths) -> i32 {
+    if let Command::VoiceAliasAudit {
+        explicit_root,
+        snapshot,
+        output,
+    } = command
+    {
+        if !explicit_root
+            || paths.root().canonicalize().ok().is_none_or(|root| {
+                LibraryPaths::default_root().canonicalize().ok().as_ref() == Some(&root)
+            })
+        {
+            eprintln!(
+                "--voice-alias-audit requires --lokalbot-storage-root for an isolated library."
+            );
+            return 2;
+        }
+        let Some(snapshot) = snapshot
+            .as_deref()
+            .filter(|s| matches!(*s, "current" | "backup"))
+        else {
+            eprintln!("--voice-alias-audit requires --voice-snapshot current or backup.");
+            return 2;
+        };
+        return match voice_alias_audit(paths, snapshot, output.as_deref()) {
+            Ok(()) => 0,
+            Err(_) => {
+                eprintln!(
+                    "Voice alias audit could not read the local library or its sealed evidence."
+                );
+                1
+            }
+        };
+    }
     if let Command::VoiceInventory {
         explicit_root,
         output,
@@ -348,7 +490,9 @@ pub fn run(command: &Command, paths: &LibraryPaths) -> i32 {
         let settings = Settings::load(&paths.settings_file());
         let library = Library::open(paths.clone()).map_err(|err| format!("{err:#}"))?;
         match command {
-            Command::VoiceEvaluate { .. } | Command::VoiceInventory { .. } => unreachable!(),
+            Command::VoiceEvaluate { .. }
+            | Command::VoiceInventory { .. }
+            | Command::VoiceAliasAudit { .. } => unreachable!(),
             Command::Health { day, json } => health(&library, &settings, day.as_deref(), *json),
             Command::Dream { day } => {
                 let day = lokalbot_engine::dreaming::validated_day(
@@ -559,6 +703,87 @@ mod tests {
         assert!(voice_inventory_with_key(&paths, Some(&output), [7; 32]).is_err());
         assert_eq!(std::fs::read(&output).unwrap(), report);
         assert_eq!(std::fs::read(&meta).unwrap(), before);
+        assert!(
+            !paths
+                .root()
+                .join(lokalbot_core::voice::PROFILES_FILE)
+                .exists()
+        );
+    }
+
+    #[test]
+    fn alias_audit_requires_isolated_root_and_snapshot_designation() {
+        let command = parse(&args(&[
+            "lokalbot",
+            "--voice-alias-audit",
+            "--voice-snapshot",
+            "backup",
+            "--voice-report",
+            "audit.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::VoiceAliasAudit {
+                explicit_root: false,
+                snapshot: Some("backup".into()),
+                output: Some("audit.json".into())
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let paths = LibraryPaths::new(dir.path());
+        assert_eq!(run(&command, &paths), 2);
+        assert_eq!(
+            run(
+                &Command::VoiceAliasAudit {
+                    explicit_root: true,
+                    snapshot: Some("unspecified".into()),
+                    output: None
+                },
+                &paths
+            ),
+            2
+        );
+    }
+
+    #[test]
+    fn alias_audit_reads_display_labels_without_enrolling_or_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("isolated");
+        let paths = LibraryPaths::new(root);
+        let library = Library::open(paths.clone()).unwrap();
+        let mut meeting = library
+            .create_meeting("Synthetic", "Test", lokalbot_core::time::now_seconds())
+            .unwrap();
+        meeting.ended_at = Some(lokalbot_core::time::now_seconds());
+        library.save_meeting(&meeting).unwrap();
+        let transcript: lokalbot_core::model::Transcript = serde_json::from_value(serde_json::json!({
+            "segments": [{"start":0.0,"end":6.0,"speaker":"them 1","text":"private fixture text","attribution":{"identity":"other","source":"system","method":"diarization"}}],
+            "speakerAliases":{"them 1":"private fixture name"}
+        })).unwrap();
+        library.save_transcript(&meeting, &transcript).unwrap();
+        let path = library
+            .meeting_dir(&meeting)
+            .join(lokalbot_core::library::TRANSCRIPT_FILE);
+        let before = std::fs::read(&path).unwrap();
+        drop(library);
+        let output = dir.path().join("alias-report.json");
+        voice_alias_audit_with_key(&paths, "backup", Some(&output), [7; 32]).unwrap();
+        let report = std::fs::read(&output).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&report).unwrap();
+        assert_eq!(json["operatorDesignatedSnapshot"], "backup");
+        assert_eq!(json["meetings"][0]["displayedAlias"]["turns"], 1);
+        assert_eq!(json["meetings"][0]["unlinkedAlias"]["labels"], 1);
+        assert_eq!(
+            json["meetings"][0]["provisionalAliasAgreement"]["compared"]["labels"],
+            0
+        );
+        let serialized = String::from_utf8(report.clone()).unwrap();
+        assert!(!serialized.contains("private fixture"));
+        assert!(!serialized.contains("them 1"));
+        assert!(voice_alias_audit_with_key(&paths, "backup", Some(&output), [7; 32]).is_err());
+        assert_eq!(std::fs::read(&output).unwrap(), report);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         assert!(
             !paths
                 .root()
