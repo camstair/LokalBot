@@ -1313,3 +1313,108 @@ fn diagnostic_wrong_top_and_no_samples_are_separate() {
         (1, 1, 1, 1)
     );
 }
+
+#[test]
+fn inventory_counts_unique_samples_and_held_out_models_without_identifiers() {
+    let held = uuid::Uuid::new_v4();
+    let training = uuid::Uuid::new_v4();
+    let name = "Fixture private name";
+    let mut profile = diagnostic_profile(name, training, 3, 3);
+    // A duplicate independent sample across contributions counts once.
+    profile.contributions.push(profile.contributions[0].clone());
+    let held_profile = diagnostic_profile("Fixture withheld only", held, 5, 3);
+    let mut wrong_model = diagnostic_profile("Fixture incompatible", training, 6, 3);
+    wrong_model.model = "old-model".into();
+    let mut state = diagnostic_state(held, name, call_samples("them 1", 3));
+    state.timeline.push(AudioTurn {
+        speaker: "unknown-private-label".into(),
+        range: TurnAnchor {
+            start: 40.0,
+            end: 45.0,
+        },
+        source: Some(AttributionSource::System),
+    });
+    let second_state = diagnostic_state(
+        training,
+        "Another confirmed person",
+        call_samples("them 1", 4),
+    );
+    let profiles = vec![profile, held_profile, wrong_model];
+    let states = vec![state, second_state];
+    let before = profiles.clone();
+    let before_states = states.clone();
+    let json = serde_json::to_value(inventory(&profiles, &states)).unwrap();
+    assert_eq!(json["profileCount"], 3);
+    assert_eq!(json["meetingsExamined"], 2);
+    assert_eq!(json["profiles"][0]["enrollment"]["independentClips"], 3);
+    assert_eq!(
+        json["profiles"][0]["enrollment"]["independentSeconds"],
+        18.0
+    );
+    assert_eq!(json["profiles"][0]["enrollment"]["contributingMeetings"], 1);
+    assert_eq!(json["profiles"][0]["usableModel"], true);
+    assert_eq!(json["profiles"][0]["referenceMeetingsWithHeldOutModel"], 1);
+    assert_eq!(json["profiles"][2]["usableModel"], false);
+    assert_eq!(
+        json["folds"][0]["usableProfileOrdinals"],
+        serde_json::json!([1])
+    );
+    assert_eq!(
+        json["folds"][1]["usableProfileOrdinals"],
+        serde_json::json!([2])
+    );
+    assert_eq!(json["unknownLabels"], 1);
+    assert_eq!(json["unknownTurns"], 1);
+    assert_eq!(json["confirmedWithoutUniqueProfile"]["labels"], 1);
+    assert_eq!(
+        json["confirmedPeopleWithoutUniqueProfile"][0]["meetings"],
+        1
+    );
+    assert_eq!(
+        json["confirmedReferences"]["queriesWithAutomaticSupport"],
+        2
+    );
+    let out = json.to_string();
+    for secret in [
+        name,
+        "Fixture withheld only",
+        "Fixture incompatible",
+        "Another confirmed person",
+        "unknown-private-label",
+        "synthetic-revision",
+        "them 1",
+        &held.to_string(),
+        &training.to_string(),
+    ] {
+        assert!(!out.contains(secret), "private value leaked");
+    }
+    assert_eq!(profiles, before);
+    assert_eq!(
+        serde_json::to_value(states).unwrap(),
+        serde_json::to_value(before_states).unwrap()
+    );
+}
+
+#[test]
+fn inventory_distinguishes_legacy_centroids_duplicate_names_and_unsupported_samples() {
+    let id = uuid::Uuid::new_v4();
+    let mut legacy = diagnostic_profile("Fixture legacy", id, 1, 1);
+    legacy.contributions[0].voiceprint = Some(voice(1, 0));
+    let mut duplicate = legacy.clone();
+    duplicate.id = uuid::Uuid::new_v4();
+    let mut mic = diagnostic_profile("Fixture mic", id, 2, 3);
+    for sample in &mut mic.contributions[0].samples {
+        sample.source = Some(AttributionSource::Microphone);
+    }
+    let profiles = vec![legacy, duplicate, mic];
+    let report = serde_json::to_value(inventory(&profiles, &[])).unwrap();
+    assert_eq!(report["profiles"][0]["enrollment"]["legacyCentroids"], 1);
+    assert_eq!(report["profiles"][0]["enrollment"]["independentClips"], 0);
+    assert_eq!(
+        report["profiles"][0]["enrollment"]["independentSeconds"],
+        0.0
+    );
+    assert_eq!(report["profiles"][0]["usableModel"], false); // duplicate name
+    assert_eq!(report["profiles"][2]["enrollment"]["independentClips"], 0);
+    assert_eq!(report["profiles"][2]["usableModel"], false);
+}
