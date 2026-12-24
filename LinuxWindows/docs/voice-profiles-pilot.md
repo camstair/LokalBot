@@ -79,3 +79,46 @@ Before broader testing: confirm review playback; clear a review override
 and reopen; verify remembered voices show one entry for a compatible duplicate;
 try a new *confirmed* name after a one-clip label; verify forget and correction
 do not leave that clip in the old person's active model. Return aggregates only.
+
+### Opt-in aggregate replay diagnostics (diagnostic prototype)
+
+On the isolated pilot copy only, add `--voice-replay-diagnostics` to the
+existing replay command and use a **new** report filename. The ordinary
+`--voice-evaluate` output is unchanged without this flag. For example:
+
+```powershell
+Start-Process -Wait -FilePath '.\LokalBot.exe' -ArgumentList '--lokalbot-storage-root "C:\Test\LokalBot-copy" --voice-evaluate --voice-replay-diagnostics --voice-target "Name on this PC" --voice-report "C:\Test\voice-folds-diagnostic.json"'
+```
+
+No training, backfill, auto-naming switch or library write is performed by the
+replay. Existing held-out folds are unchanged. The optional fold
+`diagnostics` contains only aggregate counts:
+
+- `trainingProfileRows` and `usableModels` after holdout, plus reference,
+  target and other-reference labels whose confirmed person has a usable model.
+  Target/other fields are only counted if a target was supplied.
+- Query clip-count and duration buckets over confirmed reference labels,
+  using the same eligible samples as the existing replay. Each bucket group
+  sums to `referenceLabels`.
+- `firstGate`: one mutually exclusive earliest outcome per reference label,
+  in order: no clips, fewer than two clips, inconsistent query, no usable
+  models, below suggestion score, too few clips for automatic, insufficient
+  duration, below automatic score, below margin, or automatic. A missing
+  reference-person model can coexist with another usable model; inspect the
+  dedicated model counts as well. These are first-failure counts, not
+  independent pass rates for later gates.
+- `topSuggestionCorrect`, `topSuggestionWrong`, and
+  `topSuggestionMissing` count the highest-ranked returned suggestion
+  (including a candidate already eligible for Automatic) against the
+  confirmed reference. These sum to `referenceLabels`; compare separately
+  with unchanged `correct`, `wrong`, and `abstained` automatic counts. The
+  corresponding target-suggestion counts (when a target was supplied) separate
+  correct, wrong, and missing top suggestions for the target from false
+  target suggestions on other reference labels, with correct and false target
+  turn counts using the same transcript denominator as the existing report.
+
+Report only these counts to the project team, never identities, audio,
+transcript text, embeddings, raw evidence or meeting identifiers. Review the
+headless report before deciding on a new training/matching change. Do not
+treat abstention alone as proof of accurate recognition or loosen the
+thresholds based on label counts.

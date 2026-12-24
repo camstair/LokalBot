@@ -14,6 +14,7 @@ pub enum Command {
     VoiceEvaluate {
         target: Option<String>,
         explicit_root: bool,
+        diagnostics: bool,
         output: Option<std::path::PathBuf>,
     },
 }
@@ -34,6 +35,9 @@ pub fn parse(arguments: &[String]) -> Option<Command> {
                 .filter(|s| !s.starts_with("--"))
                 .cloned(),
             explicit_root: LibraryPaths::root_from_args(arguments).is_some(),
+            diagnostics: arguments
+                .iter()
+                .any(|argument| argument == "--voice-replay-diagnostics"),
             output: value("--voice-report")
                 .filter(|s| !s.starts_with("--"))
                 .map(Into::into),
@@ -85,9 +89,10 @@ fn health(
 fn voice_evaluate(
     paths: &LibraryPaths,
     target: Option<&str>,
+    diagnostics: bool,
     output: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
-    use lokalbot_core::voice::{Store, evaluate};
+    use lokalbot_core::voice::{Store, evaluate, evaluate_diagnostics};
     let library = Library::open_read_only(paths.clone())?;
     let key = lokalbot_engine::secrets::speaker_identity_key(false)?;
     let store = Store::new(paths.root().to_path_buf(), key, |_| false);
@@ -99,7 +104,11 @@ fn voice_evaluate(
         .filter(|m| !m.is_sample() && !m.is_live())
     {
         let state = store.state(meeting)?;
-        let fold = evaluate(&state, &profiles, target);
+        let fold = if diagnostics {
+            evaluate_diagnostics(&state, &profiles, target)
+        } else {
+            evaluate(&state, &profiles, target)
+        };
         if fold.reference_labels > 0 {
             folds.push(fold);
         }
@@ -126,6 +135,7 @@ pub fn run(command: &Command, paths: &LibraryPaths) -> i32 {
     if let Command::VoiceEvaluate {
         target,
         explicit_root,
+        diagnostics,
         output,
     } = command
     {
@@ -137,7 +147,7 @@ pub fn run(command: &Command, paths: &LibraryPaths) -> i32 {
             eprintln!("--voice-evaluate requires --lokalbot-storage-root for an isolated library.");
             return 2;
         }
-        return match voice_evaluate(paths, target.as_deref(), output.as_deref()) {
+        return match voice_evaluate(paths, target.as_deref(), *diagnostics, output.as_deref()) {
             Ok(()) => 0,
             Err(_) => {
                 eprintln!(
@@ -248,6 +258,41 @@ mod tests {
             Some(Command::ExportDiagnostics("/tmp/d.zip".into()))
         );
         assert_eq!(parse(&args(&["lokalbot", "--export-diagnostics"])), None);
+    }
+
+    #[test]
+    fn voice_replay_diagnostics_are_opt_in_and_require_an_isolated_root() {
+        let command = parse(&args(&["lokalbot", "--voice-evaluate"])).unwrap();
+        assert_eq!(
+            command,
+            Command::VoiceEvaluate {
+                target: None,
+                explicit_root: false,
+                diagnostics: false,
+                output: None,
+            }
+        );
+        let command = parse(&args(&[
+            "lokalbot",
+            "--voice-evaluate",
+            "--voice-replay-diagnostics",
+            "--voice-target",
+            "Fixture",
+            "--voice-report",
+            "/tmp/report.json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            command,
+            Command::VoiceEvaluate {
+                target: Some("Fixture".into()),
+                explicit_root: false,
+                diagnostics: true,
+                output: Some("/tmp/report.json".into()),
+            }
+        );
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(run(&command, &LibraryPaths::new(dir.path())), 2);
     }
 
     #[test]
