@@ -1418,3 +1418,177 @@ fn inventory_distinguishes_legacy_centroids_duplicate_names_and_unsupported_samp
     assert_eq!(report["profiles"][2]["enrollment"]["independentClips"], 0);
     assert_eq!(report["profiles"][2]["usableModel"], false);
 }
+
+#[test]
+fn alias_audit_separates_display_names_and_confirmed_state_and_excludes_holdout() {
+    let held = uuid::Uuid::new_v4();
+    let train = uuid::Uuid::new_v4();
+    let name = "Fixture private recurring";
+    let mut state = diagnostic_state(held, name, call_samples("them 1", 3));
+    state.revision = 1;
+    let other = call_samples("them 2", 3)
+        .into_iter()
+        .map(|mut sample| {
+            sample.range.start += 35.0;
+            sample.range.end += 35.0;
+            sample
+        })
+        .collect::<Vec<_>>();
+    state.timeline.extend(other.iter().map(|s| AudioTurn {
+        speaker: s.speaker.clone(),
+        range: s.range,
+        source: s.source,
+    }));
+    state.voice_samples.extend(other);
+    let mut legacy = Assignment::new("them 2", Origin::Legacy, "synthetic-revision", vec![]);
+    legacy.name = Some(name.into());
+    state.assignments.push(legacy);
+    let mut transcript = Transcript {
+        segments: state
+            .timeline
+            .iter()
+            .map(|t| {
+                segment(
+                    t.range.start,
+                    t.range.end,
+                    &t.speaker,
+                    AttributionSource::System,
+                )
+            })
+            .collect(),
+        ..Default::default()
+    };
+    transcript
+        .speaker_aliases
+        .insert("them 1".into(), name.into());
+    transcript
+        .speaker_aliases
+        .insert("them 2".into(), "  FIXTURE private recurring ".into());
+    state.transcript_signature = Some(transcript_signature(&transcript));
+    let profile = diagnostic_profile(name, train, 3, 4);
+    let held_profile = diagnostic_profile("Fixture held only", held, 5, 4);
+    let profiles = vec![profile, held_profile];
+    let before = serde_json::to_value(&state).unwrap();
+    let profiles_before = profiles.clone();
+    let report = serde_json::to_value(alias_audit(&transcript, Some(&state), &profiles)).unwrap();
+    assert_eq!(report["rawLabels"], 2);
+    assert_eq!(report["rawTurns"], 8);
+    assert_eq!(report["displayedAlias"]["labels"], 2);
+    assert_eq!(report["distinctDisplayNames"], 1);
+    assert_eq!(report["repeatedDisplayNameGroups"], 1);
+    assert_eq!(report["alignedConfirmedAgrees"]["labels"], 1);
+    assert_eq!(report["alignedLegacyAgrees"]["labels"], 1);
+    assert_eq!(report["provisionalAliasAgreement"]["compared"]["labels"], 1);
+    assert_eq!(
+        report["provisionalAliasAgreement"]["aliasModelAvailable"]["labels"],
+        1
+    );
+    assert_eq!(
+        report["provisionalAliasAgreement"]["automaticAgrees"]["labels"],
+        1
+    );
+    // The legacy alias is not promoted into the original confirmed replay.
+    let confirmed = evaluate_diagnostics(&state, &profiles, Some(name));
+    assert_eq!(confirmed.reference_labels, 1);
+    let held_only = diagnostic_profile(name, held, 3, 4);
+    let no_training =
+        serde_json::to_value(alias_audit(&transcript, Some(&state), &[held_only])).unwrap();
+    assert_eq!(
+        no_training["provisionalAliasAgreement"]["aliasModelAvailable"]["labels"],
+        0
+    );
+    assert_eq!(
+        no_training["provisionalAliasAgreement"]["automaticAbstains"]["labels"],
+        1
+    );
+    let serialized = report.to_string();
+    for secret in [
+        name,
+        "them 1",
+        "them 2",
+        "words said here",
+        "Fixture held only",
+        &held.to_string(),
+        &train.to_string(),
+    ] {
+        assert!(!serialized.contains(secret), "private data in audit");
+    }
+    assert_eq!(serde_json::to_value(&state).unwrap(), before);
+    assert_eq!(profiles, profiles_before);
+}
+
+#[test]
+fn alias_audit_blocks_stale_conflicting_disabled_and_unclear_candidate_references() {
+    let held = uuid::Uuid::new_v4();
+    let mut state = diagnostic_state(held, "Fixture original", call_samples("them 1", 3));
+    state.revision = 1;
+    let mut transcript = call_transcript("them 1");
+    transcript
+        .speaker_aliases
+        .insert("them 1".into(), "Fixture conflicting".into());
+    transcript.segments.push(segment(
+        40.0,
+        42.0,
+        "them unclear",
+        AttributionSource::System,
+    ));
+    transcript
+        .speaker_aliases
+        .insert("them unclear".into(), "Fixture same display".into());
+    transcript
+        .segments
+        .push(segment(43.0, 45.0, "them 3", AttributionSource::Unknown));
+    transcript
+        .speaker_aliases
+        .insert("them 3".into(), "Fixture same display".into());
+    transcript
+        .segments
+        .push(segment(46.0, 47.0, "me", AttributionSource::Microphone));
+    transcript
+        .speaker_aliases
+        .insert("orphan".into(), "Fixture orphan name".into());
+    state.transcript_signature = Some(transcript_signature(&transcript));
+    let report = serde_json::to_value(alias_audit(&transcript, Some(&state), &[])).unwrap();
+    assert_eq!(report["alignedConflict"]["labels"], 1);
+    assert_eq!(report["alignedAliasOnly"]["labels"], 2);
+    assert_eq!(report["provisionalIneligible"]["labels"], 2);
+    assert_eq!(report["provisionalAliasAgreement"]["compared"]["labels"], 0);
+    assert_eq!(report["orphanAliasKeys"], 1);
+    assert_eq!(report["rawSources"]["system"]["turns"], 5);
+    assert_eq!(report["rawSources"]["unknownOrMixed"]["turns"], 1);
+    assert_eq!(report["rawSources"]["microphone"]["turns"], 1);
+    assert_eq!(report["repeatedDisplayNameGroups"], 1);
+    state.assignments[0].automatic_disabled = true;
+    let disabled = serde_json::to_value(alias_audit(&transcript, Some(&state), &[])).unwrap();
+    assert_eq!(disabled["alignedDisabled"]["labels"], 1);
+    state.transcript_signature = Some("stale".into());
+    let stale = serde_json::to_value(alias_audit(&transcript, Some(&state), &[])).unwrap();
+    assert_eq!(stale["stateAlignment"], "differentSignature");
+    assert_eq!(stale["unlinkedAlias"]["labels"], 3);
+    assert_eq!(stale["provisionalAliasAgreement"]["compared"]["labels"], 0);
+    let missing = serde_json::to_value(alias_audit(&transcript, None, &[])).unwrap();
+    assert_eq!(missing["stateAlignment"], "missingOrUnreadable");
+    assert_eq!(missing["displayedAlias"]["labels"], 3);
+}
+
+#[test]
+fn alias_audit_does_not_guess_conflicting_canonical_aliases_or_default_names() {
+    let mut transcript = call_transcript("them 1");
+    transcript
+        .speaker_aliases
+        .insert("them 1".into(), "Fixture one".into());
+    transcript
+        .speaker_aliases
+        .insert(" THEM 1 ".into(), "Fixture two".into());
+    transcript
+        .segments
+        .push(segment(35.0, 39.0, "them 2", AttributionSource::System));
+    transcript
+        .speaker_aliases
+        .insert("them 2".into(), "Them 2".into()); // generated label, not a name
+    let report = serde_json::to_value(alias_audit(&transcript, None, &[])).unwrap();
+    assert_eq!(report["ambiguousAlias"]["labels"], 1);
+    assert_eq!(report["noDisplayedAlias"]["labels"], 1);
+    assert_eq!(report["distinctDisplayNames"], 0);
+    assert_eq!(report["provisionalAliasAgreement"]["compared"]["labels"], 0);
+}
