@@ -122,3 +122,35 @@ transcript text, embeddings, raw evidence or meeting identifiers. Review the
 headless report before deciding on a new training/matching change. Do not
 treat abstention alone as proof of accurate recognition or loosen the
 thresholds based on label counts.
+
+### Opt-in read-only enrollment inventory
+
+Use the exact inventory build on the isolated pilot root (same local key).
+The report is new, not an extension of the old replay JSON:
+
+```powershell
+Start-Process -Wait -FilePath '.\LokalBot.exe' -ArgumentList '--lokalbot-storage-root "C:\Test\LokalBot-copy" --voice-inventory --voice-report "C:\Test\voice-inventory.json"'
+```
+
+The report lists anonymous profile ordinals scoped to one report. Enrollment
+counts share the matcher's independent sample filters and deduplication;
+legacy centroids are separate and not counted as independent clips or seconds.
+The usable model flag applies the actual matcher, including agreeing-majority
+and duplicate-name checks. A contributing meeting can include legacy evidence.
+Each fold excludes the entire meeting and includes usable profile ordinals.
+Confirmed-reference counts follow the existing replay definition; unknown
+labels/turns and references without a unique profile are separate, including an
+anonymous distribution of confirmed names without a unique profile. Query support
+counts measure sample count/duration eligibility, not correct recognition.
+Unknown labels are not assumed to share an identity. No stable identifiers,
+names, timestamps, audio, text, paths or vectors appear in the report.
+
+Recording availability checks the selected system track can be opened with a
+positive frame count; this does not verify all audio decodes. Review-sidecar
+counts inspect available v1 JSON structure, including older sidecars; valid
+structure does not prove it matches the current transcript. Missing review
+files are counted per meeting, available/invalid per file. Directory and
+missing identity files and identity read failures are separate; unreadable/invalid includes unsupported
+or inaccessible files and is not proof of corruption. No raw evidence leaves
+the application. No training, writing library data, or automatic naming.
+Compare coverage before asking for narrowly targeted new confirmed examples.

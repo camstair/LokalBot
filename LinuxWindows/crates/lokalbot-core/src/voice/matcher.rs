@@ -92,10 +92,28 @@ pub(crate) fn sample_voiceprint(samples: &[VoiceSample]) -> Option<Voiceprint> {
     )
 }
 
-fn call_voiceprint(profile: &VoiceProfile) -> Option<Voiceprint> {
+#[derive(Default, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CallEvidenceCounts {
+    pub contributing_meetings: usize,
+    pub independent_clips: usize,
+    pub independent_seconds: f64,
+    pub legacy_centroids: usize,
+}
+
+#[derive(Default)]
+struct CallEvidence {
+    vectors: Vec<Vec<f32>>,
+    legacy: Vec<Vec<f32>>,
+    counts: CallEvidenceCounts,
+}
+
+fn call_evidence(profile: &VoiceProfile) -> CallEvidence {
+    let mut counts = CallEvidenceCounts::default();
     if profile.model != VOICE_MODEL {
-        return None;
+        return CallEvidence::default();
     }
+    let mut meetings = std::collections::BTreeSet::new();
     let mut seen = std::collections::BTreeSet::new();
     let mut vectors = Vec::new();
     let mut legacy = Vec::new();
@@ -107,6 +125,7 @@ fn call_voiceprint(profile: &VoiceProfile) -> Option<Voiceprint> {
                 && let Some(v) = c.voiceprint.as_ref().and_then(|v| normalized(v))
             {
                 legacy.push(v);
+                meetings.insert(c.meeting_id);
             }
             continue;
         }
@@ -124,9 +143,29 @@ fn call_voiceprint(profile: &VoiceProfile) -> Option<Voiceprint> {
                 ))
             {
                 vectors.push(v);
+                meetings.insert(c.meeting_id);
+                counts.independent_seconds += sample.range.duration();
             }
         }
     }
+    counts.contributing_meetings = meetings.len();
+    counts.independent_clips = vectors.len();
+    counts.legacy_centroids = legacy.len();
+    CallEvidence {
+        vectors,
+        legacy,
+        counts,
+    }
+}
+
+pub(super) fn call_evidence_counts(profile: &VoiceProfile) -> CallEvidenceCounts {
+    call_evidence(profile).counts
+}
+
+fn call_voiceprint(profile: &VoiceProfile) -> Option<Voiceprint> {
+    let CallEvidence {
+        vectors, legacy, ..
+    } = call_evidence(profile);
     if vectors.len() < 3 {
         // Compatibility only: do not promote a new one-clip review to a model.
         return voiceprint(&legacy.iter().map(Vec::as_slice).collect::<Vec<_>>());
@@ -389,6 +428,12 @@ impl<'a> CallModels<'a> {
 
     pub(super) fn len(&self) -> usize {
         self.0.len()
+    }
+
+    pub(super) fn has_profile(&self, profile: &VoiceProfile) -> bool {
+        self.0
+            .iter()
+            .any(|(p, _)| p.id == profile.id && p.model == profile.model)
     }
 
     pub(super) fn has_name_key(&self, key: &str) -> bool {
