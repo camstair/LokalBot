@@ -347,6 +347,20 @@ pub fn matches(samples: &[VoiceSample], profiles: &[VoiceProfile]) -> Vec<NameMa
 
 pub(super) struct CallModels<'a>(Vec<(&'a VoiceProfile, Voiceprint)>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallGate {
+    NoSamples,
+    TooFewForSuggestion,
+    InconsistentQuery,
+    NoModels,
+    BelowSuggestionScore,
+    TooFewForAutomatic,
+    BelowAutomaticDuration,
+    BelowAutomaticScore,
+    BelowAutomaticMargin,
+    Automatic,
+}
+
 impl<'a> CallModels<'a> {
     pub(super) fn new(profiles: &'a [VoiceProfile]) -> Self {
         Self(
@@ -370,18 +384,35 @@ impl<'a> CallModels<'a> {
     }
 
     pub(super) fn identify(&self, samples: &[VoiceSample]) -> Vec<NameMatch> {
+        self.identify_with_gate(samples).0
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(super) fn has_name_key(&self, key: &str) -> bool {
+        self.0
+            .iter()
+            .any(|(profile, _)| name_key(&profile.name) == key)
+    }
+
+    pub(super) fn identify_with_gate(&self, samples: &[VoiceSample]) -> (Vec<NameMatch>, CallGate) {
         call_matches(samples, self)
     }
 }
 
-fn call_matches(samples: &[VoiceSample], models: &CallModels<'_>) -> Vec<NameMatch> {
+fn call_matches(samples: &[VoiceSample], models: &CallModels<'_>) -> (Vec<NameMatch>, CallGate) {
+    if samples.is_empty() {
+        return (Vec::new(), CallGate::NoSamples);
+    }
     if samples.len() < 2 {
-        return Vec::new();
+        return (Vec::new(), CallGate::TooFewForSuggestion);
     }
     let Some(query) =
         sample_voiceprint(samples).filter(|q| q.consistency >= call::MINIMUM_CONSISTENCY)
     else {
-        return Vec::new();
+        return (Vec::new(), CallGate::InconsistentQuery);
     };
     let mut scored: Vec<(&VoiceProfile, f64)> = models
         .0
@@ -390,21 +421,30 @@ fn call_matches(samples: &[VoiceSample], models: &CallModels<'_>) -> Vec<NameMat
         .collect();
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
     let seconds: f64 = samples.iter().map(|s| s.range.duration()).sum();
-    scored
+    let Some((best, score)) = scored.first() else {
+        return (Vec::new(), CallGate::NoModels);
+    };
+    let competing_score = |profile: &VoiceProfile| {
+        let name = name_key(&profile.name);
+        scored
+            .iter()
+            .filter(|(other, _)| name_key(&other.name) != name)
+            .map(|(_, score)| *score)
+            .fold(-1.0, f64::max)
+    };
+    let gate = if *score < call::SUGGESTED_SCORE {
+        CallGate::BelowSuggestionScore
+    } else {
+        automatic_gate(samples.len(), seconds, *score, competing_score(best))
+    };
+    let matches = scored
         .iter()
         .take(3)
         .filter(|(_, score)| *score >= call::SUGGESTED_SCORE)
         .map(|(profile, score)| {
-            let name = name_key(&profile.name);
-            let next = scored
-                .iter()
-                .filter(|(other, _)| name_key(&other.name) != name)
-                .map(|(_, score)| *score)
-                .fold(-1.0, f64::max);
-            let automatic = samples.len() >= 3
-                && seconds >= 15.0
-                && *score >= call::AUTOMATIC_SCORE
-                && *score - next >= call::AUTOMATIC_MARGIN;
+            let next = competing_score(profile);
+            let automatic =
+                automatic_gate(samples.len(), seconds, *score, next) == CallGate::Automatic;
             name_match(
                 profile,
                 samples,
@@ -418,7 +458,22 @@ fn call_matches(samples: &[VoiceSample], models: &CallModels<'_>) -> Vec<NameMat
                 Some(call::POLICY_VERSION),
             )
         })
-        .collect()
+        .collect();
+    (matches, gate)
+}
+
+fn automatic_gate(clips: usize, seconds: f64, score: f64, next: f64) -> CallGate {
+    if clips < 3 {
+        CallGate::TooFewForAutomatic
+    } else if seconds < 15.0 {
+        CallGate::BelowAutomaticDuration
+    } else if score < call::AUTOMATIC_SCORE {
+        CallGate::BelowAutomaticScore
+    } else if score - next < call::AUTOMATIC_MARGIN {
+        CallGate::BelowAutomaticMargin
+    } else {
+        CallGate::Automatic
+    }
 }
 
 fn name_match(

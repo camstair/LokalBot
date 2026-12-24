@@ -1008,3 +1008,308 @@ fn pooled_voice_rejects_an_outlier_and_abstains_on_an_even_split() {
     );
     assert!(matches(&call_samples("them 2", 9), &p).is_empty());
 }
+
+fn diagnostic_profile(
+    name: &str,
+    meeting_id: uuid::Uuid,
+    axis: usize,
+    count: usize,
+) -> VoiceProfile {
+    VoiceProfile {
+        id: uuid::Uuid::new_v4(),
+        name: name.into(),
+        is_local_user: None,
+        confirmed_names: vec![name.into()],
+        revision: 1,
+        contributions: vec![Contribution {
+            meeting_id,
+            audio_revision: "synthetic-revision".into(),
+            speaker_id: uuid::Uuid::new_v4(),
+            decision_id: uuid::Uuid::new_v4(),
+            confirmed_at: chrono::Utc::now(),
+            samples: call_samples("them 1", axis)[..count].to_vec(),
+            voiceprint: None,
+        }],
+        model: VOICE_MODEL.into(),
+    }
+}
+
+fn diagnostic_state(
+    meeting_id: uuid::Uuid,
+    name: &str,
+    samples: Vec<VoiceSample>,
+) -> IdentityState {
+    let mut state = IdentityState::new(meeting_id);
+    state.timeline = call_samples("them 1", 3)
+        .into_iter()
+        .map(|sample| AudioTurn {
+            speaker: sample.speaker,
+            range: sample.range,
+            source: sample.source,
+        })
+        .collect();
+    state.voice_samples = samples;
+    let mut assignment = Assignment::new(
+        "them 1",
+        Origin::UserConfirmed,
+        "synthetic-revision",
+        vec![],
+    );
+    assignment.name = Some(name.into());
+    state.assignments.push(assignment);
+    state
+}
+
+#[test]
+fn diagnostic_holdout_excludes_its_only_profile() {
+    let held = uuid::Uuid::new_v4();
+    let name = "Fixture held-only";
+    let state = diagnostic_state(held, name, call_samples("them 1", 3));
+    let fold = evaluate_diagnostics(&state, &[diagnostic_profile(name, held, 3, 4)], Some(name));
+    assert_eq!((fold.unseen_person_labels, fold.abstained), (1, 1));
+    let d = fold.diagnostics.unwrap();
+    assert_eq!((d.training_profile_rows, d.usable_models), (0, 0));
+    assert_eq!(
+        (d.reference_labels_with_model, d.target_labels_with_model),
+        (0, 0)
+    );
+    assert_eq!(d.first_gate.no_models, 1);
+    assert_eq!(d.top_suggestion_missing, 1);
+}
+
+#[test]
+fn diagnostic_two_clips_can_suggest_but_not_auto() {
+    let name = "Fixture matched";
+    let state = diagnostic_state(
+        uuid::Uuid::new_v4(),
+        name,
+        call_samples("them 1", 3)[..2].to_vec(),
+    );
+    let fold = evaluate_diagnostics(
+        &state,
+        &[diagnostic_profile(name, uuid::Uuid::new_v4(), 3, 4)],
+        Some(name),
+    );
+    assert_eq!((fold.correct, fold.abstained), (0, 1));
+    let d = fold.diagnostics.unwrap();
+    assert_eq!((d.training_profile_rows, d.usable_models), (1, 1));
+    assert_eq!(
+        (d.reference_labels_with_model, d.target_labels_with_model),
+        (1, 1)
+    );
+    assert_eq!((d.query_clips_two, d.query_seconds_under_fifteen), (1, 1));
+    assert_eq!(d.first_gate.too_few_for_automatic, 1);
+    assert_eq!((d.top_suggestion_correct, d.top_suggestion_missing), (1, 0));
+    assert_eq!(
+        (
+            d.target_top_suggestion_correct,
+            d.target_top_suggestion_correct_turns
+        ),
+        (1, 4)
+    );
+}
+
+#[test]
+fn diagnostic_three_clean_clips_match_and_keep_legacy_report_identical() {
+    let name = "Fixture correct";
+    let state = diagnostic_state(
+        uuid::Uuid::new_v4(),
+        name,
+        call_samples("them 1", 3)[..3].to_vec(),
+    );
+    let profiles = vec![
+        diagnostic_profile(name, uuid::Uuid::new_v4(), 3, 4),
+        diagnostic_profile("Fixture competitor", uuid::Uuid::new_v4(), 30, 4),
+    ];
+    let before = state.clone();
+    let fold = evaluate_diagnostics(&state, &profiles, Some(name));
+    assert_eq!(
+        (fold.correct, fold.target_correct, fold.abstained),
+        (1, 1, 0)
+    );
+    let d = fold.diagnostics.as_ref().unwrap();
+    assert_eq!(
+        (
+            d.usable_models,
+            d.first_gate.automatic,
+            d.top_suggestion_correct
+        ),
+        (2, 1, 1)
+    );
+    assert_eq!(
+        (d.query_clips_three_or_more, d.query_seconds_fifteen_or_more),
+        (1, 1)
+    );
+    let raw = serde_json::to_string(&fold).unwrap();
+    for private in [
+        name,
+        "Fixture competitor",
+        "them 1",
+        "synthetic-revision",
+        "vector",
+        "embedding",
+        "transcript",
+    ] {
+        assert!(!raw.contains(private), "{private}");
+    }
+    let mut detailed = serde_json::to_value(fold).unwrap();
+    detailed.as_object_mut().unwrap().remove("diagnostics");
+    let ordinary = serde_json::to_value(evaluate(&state, &profiles, Some(name))).unwrap();
+    assert!(ordinary.get("diagnostics").is_none());
+    assert_eq!(detailed, ordinary);
+    assert_eq!(state, before);
+}
+
+#[test]
+fn diagnostic_row_is_not_a_usable_model_and_missing_reference_is_counted() {
+    let name = "Fixture sparse";
+    let state = diagnostic_state(uuid::Uuid::new_v4(), name, call_samples("them 1", 3));
+    let fold = evaluate_diagnostics(
+        &state,
+        &[diagnostic_profile(name, uuid::Uuid::new_v4(), 3, 2)],
+        Some(name),
+    );
+    assert_eq!(
+        (
+            fold.unseen_person_labels,
+            fold.no_sample_labels,
+            fold.abstained
+        ),
+        (0, 0, 1)
+    );
+    let d = fold.diagnostics.unwrap();
+    assert_eq!(
+        (
+            d.training_profile_rows,
+            d.usable_models,
+            d.reference_labels_with_model
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(d.first_gate.no_models, 1);
+
+    let negative = diagnostic_state(
+        uuid::Uuid::new_v4(),
+        "Fixture unknown",
+        call_samples("them 1", 30),
+    );
+    let fold = evaluate_diagnostics(
+        &negative,
+        &[diagnostic_profile(name, uuid::Uuid::new_v4(), 3, 4)],
+        Some(name),
+    );
+    assert_eq!(
+        (
+            fold.unseen_person_labels,
+            fold.other_reference_labels,
+            fold.false_target
+        ),
+        (1, 1, 0)
+    );
+    let d = fold.diagnostics.unwrap();
+    assert_eq!(
+        (d.usable_models, d.other_reference_labels_with_model),
+        (1, 0)
+    );
+    assert_eq!(
+        (
+            d.first_gate.below_suggestion_score,
+            d.top_suggestion_missing
+        ),
+        (1, 1)
+    );
+}
+
+#[test]
+fn diagnostic_gates_explain_each_first_failure_without_names() {
+    use matcher::{CallGate, CallModels};
+    let model = diagnostic_profile("Fixture match", uuid::Uuid::new_v4(), 3, 4);
+    let profiles = vec![model.clone()];
+    let models = CallModels::new(&profiles);
+    let base = call_samples("them 1", 3);
+    assert_eq!(models.identify_with_gate(&[]).1, CallGate::NoSamples);
+    assert_eq!(
+        models.identify_with_gate(&base[..1]).1,
+        CallGate::TooFewForSuggestion
+    );
+    let mut inconsistent = base[..2].to_vec();
+    inconsistent[1].vector = voice(30, 0);
+    assert_eq!(
+        models.identify_with_gate(&inconsistent).1,
+        CallGate::InconsistentQuery
+    );
+    let mut short = base[..3].to_vec();
+    for sample in &mut short {
+        sample.range.end = sample.range.start + 4.0;
+    }
+    assert_eq!(
+        models.identify_with_gate(&short).1,
+        CallGate::BelowAutomaticDuration
+    );
+
+    let mut weak = base[..3].to_vec();
+    for sample in &mut weak {
+        sample.vector = vec![0.0; VOICE_DIMENSION];
+        sample.vector[3] = 0.65;
+        sample.vector[30] = (1.0_f32 - 0.65_f32.powi(2)).sqrt();
+    }
+    assert_eq!(
+        models.identify_with_gate(&weak).1,
+        CallGate::BelowAutomaticScore
+    );
+
+    let ambiguous = vec![
+        model,
+        diagnostic_profile("Fixture tie", uuid::Uuid::new_v4(), 3, 4),
+    ];
+    let models = CallModels::new(&ambiguous);
+    assert_eq!(
+        models.identify_with_gate(&base).1,
+        CallGate::BelowAutomaticMargin
+    );
+    assert!(
+        models
+            .identify(&base)
+            .iter()
+            .all(|m| m.tier == MatchTier::Suggested)
+    );
+}
+
+#[test]
+fn diagnostic_wrong_top_and_no_samples_are_separate() {
+    let profiles = vec![diagnostic_profile(
+        "Fixture wrong",
+        uuid::Uuid::new_v4(),
+        3,
+        4,
+    )];
+    let state = diagnostic_state(
+        uuid::Uuid::new_v4(),
+        "Fixture reference",
+        call_samples("them 1", 3)[..2].to_vec(),
+    );
+    let fold = evaluate_diagnostics(&state, &profiles, Some("Fixture wrong"));
+    assert_eq!((fold.abstained, fold.wrong, fold.false_target), (1, 0, 0));
+    let d = fold.diagnostics.unwrap();
+    assert_eq!((d.top_suggestion_wrong, d.top_suggestion_missing), (1, 0));
+    assert_eq!(
+        (
+            d.false_target_top_suggestion,
+            d.false_target_top_suggestion_turns
+        ),
+        (1, 4)
+    );
+
+    let empty = diagnostic_state(uuid::Uuid::new_v4(), "Fixture reference", vec![]);
+    let fold = evaluate_diagnostics(&empty, &profiles, None);
+    let d = fold.diagnostics.unwrap();
+    assert_eq!(
+        (
+            d.query_clips_zero,
+            d.query_seconds_zero,
+            d.first_gate.no_samples,
+            d.top_suggestion_missing
+        ),
+        (1, 1, 1, 1)
+    );
+}

@@ -1,6 +1,6 @@
 mod evaluation;
 mod evidence;
-pub use evaluation::{evaluate, profiles_without_meeting};
+pub use evaluation::{evaluate, evaluate_diagnostics, profiles_without_meeting};
 mod matcher;
 mod resolver;
 mod service;
